@@ -1,0 +1,40 @@
+name: Сборка IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Собрать ядро Rust для iPhone
+        run: cargo build -p dc-ffi --release --target aarch64-apple-ios
+      - name: Установить xcodegen
+        run: brew install xcodegen
+      - name: Создать проект Xcode
+        working-directory: ios
+        run: xcodegen generate
+      - name: Собрать IPA без подписи
+        working-directory: ios
+        run: |
+          xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
+            -sdk iphoneos -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build clean build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CartoonStudio.app Payload/
+          zip -qr CartoonStudio.ipa Payload
+      - name: Опубликовать IPA в Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          files: ios/CartoonStudio.ipa
