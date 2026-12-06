@@ -1,0 +1,13 @@
+target/
+# Чужие модели и анимации не храним в публичном репозитории
+*.ati
+*.atp
+*.ats
+x64.zip
+samples/
+# Секреты Apple и ключи
+*.p12
+*.p8
+*.pem
+*.cer
+*.mobileprovision
