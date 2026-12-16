@@ -5,6 +5,7 @@
 //! Как и в ATI, все файлы хранятся без изменений, поэтому при записи ничего не теряется.
 
 use crate::ati::{read_ati, Ati};
+use crate::util::is_junk;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
@@ -53,8 +54,22 @@ impl Atp {
     pub fn logo(&self) -> Option<&[u8]> {
         self.files.get("logo.png").map(|v| v.as_slice())
     }
+    /// Путь модели внутри пака: обычно `items/<имя>.ati`, но в некоторых паках
+    /// (например prehistoric.animals) модели лежат прямо в корне архива.
+    pub fn item_path(&self, item: &PackItem) -> Option<String> {
+        resolve_item(&self.files, item)
+    }
     pub fn item_bytes(&self, item: &PackItem) -> Option<&[u8]> {
-        self.files.get(&item.path()).map(|v| v.as_slice())
+        let path = self.item_path(item)?;
+        self.files.get(&path).map(|v| v.as_slice())
+    }
+    /// Фоны, которые лежат в паке (`bgs/*.zip`).
+    pub fn background_paths(&self) -> Vec<&str> {
+        self.files
+            .keys()
+            .filter(|k| k.starts_with("bgs/") && k.ends_with(".zip") && !is_junk(k))
+            .map(|k| k.as_str())
+            .collect()
     }
     /// Читает одну модель из пака.
     pub fn read_item(&self, item: &PackItem) -> Result<Ati, String> {
@@ -71,6 +86,18 @@ impl Atp {
             .filter(|i| q.is_empty() || i.sname.to_lowercase().contains(&q))
             .collect()
     }
+}
+
+fn resolve_item(files: &BTreeMap<String, Vec<u8>>, item: &PackItem) -> Option<String> {
+    let in_items = item.path();
+    if files.contains_key(&in_items) {
+        return Some(in_items);
+    }
+    let in_root = format!("{}.ati", item.sname);
+    if files.contains_key(&in_root) {
+        return Some(in_root);
+    }
+    None
 }
 
 fn parse_manifest(xml: &str) -> Result<Vec<PackItem>, String> {
@@ -124,7 +151,7 @@ fn read_atp_inner(bytes: &[u8]) -> Result<Atp, String> {
         if f.is_dir() {
             continue;
         }
-        let name = f.name().to_string();
+        let name = crate::util::entry_name(f.name_raw(), f.name());
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)
             .map_err(|e| format!("не удалось прочитать «{name}»: {e}"))?;
@@ -153,22 +180,23 @@ fn read_atp_inner(bytes: &[u8]) -> Result<Atp, String> {
         }
     };
 
-    let missing = items.iter().filter(|i| !files.contains_key(&i.path())).count();
+    let missing = items.iter().filter(|i| resolve_item(&files, i).is_none()).count();
     if missing > 0 {
         dc_log::warn(
             SRC,
-            format!("{missing} моделей из манифеста не найдены как файлы в items/"),
+            format!("{missing} моделей из манифеста не найдены как файлы в паке"),
         );
     }
-    let listed: std::collections::BTreeSet<String> = items.iter().map(|i| i.path()).collect();
+    let listed: std::collections::BTreeSet<String> =
+        items.iter().filter_map(|i| resolve_item(&files, i)).collect();
     let extra = files
         .keys()
-        .filter(|k| k.starts_with("items/") && k.ends_with(".ati") && !listed.contains(*k))
+        .filter(|k| k.ends_with(".ati") && !is_junk(k) && !listed.contains(*k))
         .count();
     if extra > 0 {
         dc_log::warn(
             SRC,
-            format!("{extra} файлов .ati лежат в items/, но их нет в манифесте"),
+            format!("{extra} файлов .ati есть в паке, но их нет в манифесте"),
         );
     }
 
@@ -254,6 +282,22 @@ mod tests {
         let p = read_atp(&sample()).unwrap();
         let a = p.read_item(&p.items[1]).unwrap();
         assert_eq!(a.points.len(), 1);
+    }
+
+    #[test]
+    fn finds_models_stored_in_archive_root() {
+        let ati = sample_ati();
+        let z = build_zip(&[
+            ("meta.txt", META.as_bytes()),
+            ("manifest.xml", MANIFEST.as_bytes()),
+            ("(H) Big Cannon.ati", &ati[..]),
+            ("items/Small Sword.ati", &ati[..]),
+            ("__MACOSX/._manifest.xml", &b"junk"[..]),
+        ]);
+        let p = read_atp(&z).unwrap();
+        assert_eq!(p.item_path(&p.items[0]).as_deref(), Some("(H) Big Cannon.ati"));
+        assert_eq!(p.item_path(&p.items[1]).as_deref(), Some("items/Small Sword.ati"));
+        assert!(p.read_item(&p.items[0]).is_ok());
     }
 
     #[test]
