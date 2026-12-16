@@ -1,0 +1,8 @@
+[package]
+name = "dc-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dc-log = { path = "../dc-log" }
+dc-formats = { path = "../dc-formats" }
