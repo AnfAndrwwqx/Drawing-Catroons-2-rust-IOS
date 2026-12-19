@@ -1,0 +1,10 @@
+[package]
+name = "dc-formats"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dc-log = { path = "../dc-log" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+serde_json = "1"
