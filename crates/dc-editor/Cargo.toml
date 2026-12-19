@@ -1,8 +1,10 @@
 [package]
-name = "dc-engine"
+name = "dc-editor"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
 dc-log = { path = "../dc-log" }
 dc-formats = { path = "../dc-formats" }
+dc-engine = { path = "../dc-engine" }
+serde_json = "1"

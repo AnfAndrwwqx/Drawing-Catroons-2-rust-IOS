@@ -27,14 +27,8 @@ struct CartoonStudioApp: App {
 struct RootView: View {
     var body: some View {
         TabView {
-            VStack(spacing: 12) {
-                Text("Cartoon Studio").font(.title)
-                Text("Каркас приложения. Редактор анимации появится позже.")
-                    .multilineTextAlignment(.center)
-                    .foregroundColor(.secondary)
-            }
-            .padding()
-            .tabItem { Label("Главная", systemImage: "house") }
+            StudioView()
+                .tabItem { Label("Студия", systemImage: "film") }
 
             DevLogView()
                 .tabItem { Label("Дев-лог", systemImage: "list.bullet.rectangle") }

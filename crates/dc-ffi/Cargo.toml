@@ -9,3 +9,4 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 dc-log = { path = "../dc-log" }
 dc-formats = { path = "../dc-formats" }
+dc-editor = { path = "../dc-editor" }

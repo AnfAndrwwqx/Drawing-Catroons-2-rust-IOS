@@ -1,0 +1,725 @@
+//! Сессия редактирования одной сцены.
+
+use crate::affine::Affine;
+use crate::kinematics;
+use crate::library::{remove_number, Library};
+use crate::render::{picture_move_matrix, render_frame, FrameRender};
+use dc_engine::camera::PictureMove;
+use dc_engine::state::UnitState;
+use dc_engine::timeline::{build_timeline, key_frame, Timeline};
+use dc_formats::ati::Point;
+use dc_formats::ats::{read_ats, write_ats, Ats, Frame, Scene, Unit};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+const SRC: &str = "editor";
+const MAX_UNDO: usize = 100;
+/// Версия формата сцены, с которой приложение сохраняет новые сцены (самая новая в демо).
+const SCENE_VERSION_CODE: i64 = 376;
+pub const DEFAULT_INTERFRAMES: i64 = 24;
+
+#[derive(Clone)]
+struct Snapshot {
+    frames: Vec<Frame>,
+    current: usize,
+}
+
+pub struct Session {
+    pub ats: Ats,
+    pub lib: Library,
+    pub current: usize,
+    pub name: String,
+    pub dirty: bool,
+    timeline: Option<Timeline>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn empty_frame(id: i64) -> Frame {
+    Frame {
+        id,
+        bg: Some([1.0, 0.0, 0.0, 0.0]),
+        camera: Some([1.0, 0.0, 0.0, 0.0]),
+        bg_name: Some("#ffffff".into()),
+        units: Vec::new(),
+        attrs: BTreeMap::new(),
+    }
+}
+
+fn is_base(p: &Point) -> bool {
+    p.attrs.get("base").map_or(false, |v| v.trim() == "true")
+}
+
+impl Session {
+    pub fn new_scene(width: f64, height: f64, name: &str) -> Session {
+        let scene = Scene {
+            version_code: SCENE_VERSION_CODE,
+            width,
+            height,
+            interframes: DEFAULT_INTERFRAMES,
+            no_interpolation: None,
+            no_interpolation_frames: None,
+            frames: vec![empty_frame(0)],
+            attrs: BTreeMap::new(),
+        };
+        let metadata = json!({
+            "audioFormat": 1,
+            "mAppName": "com.zalivka.animation2",
+            "mAppVersion": "0.5.41",
+            "mAuthor": "<no author>",
+            "mContentVersion": 0,
+            "mCreatedAt": now_ms(),
+            "mName": name,
+            "speechUsed": false
+        });
+        let mut ats = Ats {
+            scene,
+            metadata: Some(metadata),
+            animations: Some(json!([])),
+            order: Vec::new(),
+            files: BTreeMap::new(),
+        };
+        ats.update_model_xml();
+        for f in ["metadata.txt", "animations_v2.txt"] {
+            ats.files.insert(f.to_string(), b"{}".to_vec());
+            ats.order.push(f.to_string());
+        }
+        dc_log::info(SRC, format!("Новая сцена «{name}» {width}×{height}"));
+        Session {
+            ats,
+            lib: Library::new(),
+            current: 0,
+            name: name.to_string(),
+            dirty: true,
+            timeline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    pub fn open(bytes: &[u8], fallback_name: &str) -> Result<Session, String> {
+        let ats = read_ats(bytes)?;
+        let name = ats.name().unwrap_or(fallback_name).to_string();
+        if ats.scene.frames.is_empty() {
+            return Err("в сцене нет ни одного кадра".into());
+        }
+        dc_log::info(SRC, format!("Открыта сцена «{name}», кадров {}", ats.scene.frames.len()));
+        Ok(Session {
+            ats,
+            lib: Library::new(),
+            current: 0,
+            name,
+            dirty: false,
+            timeline: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        })
+    }
+
+    pub fn save(&mut self) -> Result<Vec<u8>, String> {
+        self.ats.update_model_xml();
+        if let Some(m) = &mut self.ats.metadata {
+            if let Some(o) = m.as_object_mut() {
+                o.insert("mName".into(), Value::String(self.name.clone()));
+            }
+            let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
+            if !self.ats.files.contains_key("metadata.txt") {
+                self.ats.order.push("metadata.txt".into());
+            }
+            self.ats.files.insert("metadata.txt".into(), bytes);
+        }
+        if let Some(a) = &self.ats.animations {
+            let bytes = serde_json::to_vec(a).map_err(|e| e.to_string())?;
+            if !self.ats.files.contains_key("animations_v2.txt") {
+                self.ats.order.push("animations_v2.txt".into());
+            }
+            self.ats.files.insert("animations_v2.txt".into(), bytes);
+        }
+        let out = write_ats(&self.ats)?;
+        self.dirty = false;
+        dc_log::info(SRC, format!("Сцена «{}» сохранена, {} байт", self.name, out.len()));
+        Ok(out)
+    }
+
+    // ----- недоступные снаружи помощники -----
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { frames: self.ats.scene.frames.clone(), current: self.current }
+    }
+
+    fn push_undo(&mut self) {
+        let s = self.snapshot();
+        self.undo.push(s);
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.timeline = None;
+    }
+
+    fn renumber(&mut self) {
+        for (i, f) in self.ats.scene.frames.iter_mut().enumerate() {
+            f.id = i as i64;
+        }
+    }
+
+    fn frame_mut(&mut self) -> &mut Frame {
+        let i = self.current.min(self.ats.scene.frames.len() - 1);
+        &mut self.ats.scene.frames[i]
+    }
+
+    fn unit_mut(&mut self, name: &str) -> Result<&mut Unit, String> {
+        self.frame_mut()
+            .units
+            .iter_mut()
+            .find(|u| u.name == name)
+            .ok_or_else(|| format!("на этом кадре нет юнита «{name}»"))
+    }
+
+    // ----- кадры -----
+
+    pub fn frame_count(&self) -> usize {
+        self.ats.scene.frames.len()
+    }
+
+    pub fn select_frame(&mut self, i: usize) -> Result<(), String> {
+        if i >= self.frame_count() {
+            return Err(format!("кадра {i} нет, всего {}", self.frame_count()));
+        }
+        self.current = i;
+        Ok(())
+    }
+
+    /// Копия текущего кадра вставляется после него и становится текущей.
+    pub fn add_frame(&mut self) {
+        self.push_undo();
+        let copy = self.ats.scene.frames[self.current].clone();
+        self.ats.scene.frames.insert(self.current + 1, copy);
+        self.current += 1;
+        self.renumber();
+        self.changed();
+    }
+
+    pub fn delete_frame(&mut self) -> Result<(), String> {
+        if self.frame_count() <= 1 {
+            return Err("нельзя удалить единственный кадр".into());
+        }
+        self.push_undo();
+        self.ats.scene.frames.remove(self.current);
+        self.current = self.current.min(self.frame_count() - 1);
+        self.renumber();
+        self.changed();
+        Ok(())
+    }
+
+    // ----- юниты -----
+
+    fn unique_name(&self, base: &str) -> String {
+        let used = |n: &str| self.ats.scene.frames.iter().any(|f| f.units.iter().any(|u| u.name == n));
+        if !used(base) {
+            return base.to_string();
+        }
+        (1..)
+            .map(|n| format!("{base}#{n}"))
+            .find(|n| !used(n))
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    /// Добавляет модель из пака в центр сцены на текущем кадре и на всех следующих.
+    pub fn add_unit(&mut self, pack: &str, sname: &str) -> Result<String, String> {
+        let bytes = self
+            .lib
+            .pack_item_bytes(pack, sname)
+            .ok_or_else(|| format!("в паке «{pack}» нет модели «{sname}»"))?;
+        let ati = dc_formats::ati::read_ati(&bytes)?;
+        let scale = ati.scale().unwrap_or(1.0);
+        let base = ati
+            .points
+            .iter()
+            .find(|p| is_base(p))
+            .ok_or("у модели нет базовой точки")?;
+        let (cx, cy) = (self.ats.scene.width / 2.0, self.ats.scene.height / 2.0);
+        let points: Vec<Point> = ati
+            .points
+            .iter()
+            .map(|p| {
+                let mut attrs = p.attrs.clone();
+                for k in ["id", "x", "y", "par"] {
+                    attrs.remove(k);
+                }
+                Point {
+                    id: p.id,
+                    x: cx + (p.x - base.x) * scale,
+                    y: cy + (p.y - base.y) * scale,
+                    parent: p.parent,
+                    attrs,
+                }
+            })
+            .collect();
+        let full = format!("{pack}:{sname}");
+        let name = self.unique_name(&full);
+        let arrange = self
+            .ats
+            .scene
+            .frames
+            .iter()
+            .flat_map(|f| f.units.iter().map(|u| u.arrange))
+            .max()
+            .map_or(0, |m| m + 1);
+        let unit = Unit {
+            name: name.clone(),
+            kind: Some("unit".into()),
+            flipped: false,
+            arrange,
+            scale,
+            alpha: 1.0,
+            state: Some(0),
+            points,
+            attrs: BTreeMap::new(),
+        };
+        UnitState::from_unit(&unit).map_err(|e| format!("модель «{full}» не подходит: {e}"))?;
+        self.push_undo();
+        let path = format!("{pack}/items/{sname}.ati");
+        if !self.ats.files.contains_key(&path) {
+            self.ats.order.push(path.clone());
+            self.ats.files.insert(path, bytes);
+        }
+        let from = self.current;
+        for f in self.ats.scene.frames.iter_mut().skip(from) {
+            f.units.push(unit.clone());
+        }
+        self.lib.clear_cache();
+        self.changed();
+        dc_log::info(SRC, format!("Добавлен юнит «{name}» на кадр {from} и дальше"));
+        Ok(name)
+    }
+
+    /// Убирает юнит с текущего кадра и со всех следующих.
+    pub fn remove_unit(&mut self, name: &str) -> Result<(), String> {
+        self.unit_mut(name)?;
+        self.push_undo();
+        let from = self.current;
+        for f in self.ats.scene.frames.iter_mut().skip(from) {
+            f.units.retain(|u| u.name != name);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Вызвать один раз в начале жеста: запоминает состояние для отмены.
+    pub fn begin_edit(&mut self) {
+        self.push_undo();
+    }
+
+    pub fn drag_point(&mut self, unit: &str, id: i64, x: f64, y: f64) -> Result<bool, String> {
+        let key = remove_number(unit).to_string();
+        let stretchable = self
+            .lib
+            .item_for(&key, &self.ats.files)
+            .map_or(false, |it| it.stretchable.contains(&id));
+        let u = self.unit_mut(unit)?;
+        let moved = kinematics::drag_point(&mut u.points, id, x, y, stretchable);
+        if moved {
+            self.changed();
+        }
+        Ok(moved)
+    }
+
+    pub fn flip_unit(&mut self, name: &str) -> Result<(), String> {
+        self.push_undo();
+        let u = self.unit_mut(name)?;
+        let bx = u.points.iter().find(|p| is_base(p)).map(|p| p.x).ok_or("нет базовой точки")?;
+        for p in &mut u.points {
+            p.x = bx - (p.x - bx);
+        }
+        u.flipped = !u.flipped;
+        self.changed();
+        Ok(())
+    }
+
+    /// Умножает масштаб юнита на `k` (вокруг базовой точки).
+    pub fn scale_unit(&mut self, name: &str, k: f32) -> Result<(), String> {
+        if !(k.is_finite() && k > 0.0) {
+            return Err("масштаб должен быть положительным".into());
+        }
+        let u = self.unit_mut(name)?;
+        let mut st = UnitState::from_unit(u)?;
+        let b = st.base().ok_or("нет базовой точки")?.clone();
+        let target = (st.scale * k).max(0.02).min(20.0);
+        st.scale_at(b.x, b.y, target);
+        st.apply_to_unit(u)?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn set_alpha(&mut self, name: &str, alpha: f32) -> Result<(), String> {
+        let u = self.unit_mut(name)?;
+        u.alpha = alpha.max(0.0).min(1.0) as f64;
+        self.changed();
+        Ok(())
+    }
+
+    /// Двигает юнит по слоям: `delta` > 0 — выше.
+    pub fn arrange_unit(&mut self, name: &str, delta: i64) -> Result<(), String> {
+        self.push_undo();
+        let u = self.unit_mut(name)?;
+        u.arrange += delta;
+        self.changed();
+        Ok(())
+    }
+
+    // ----- камера -----
+
+    pub fn camera(&self) -> PictureMove {
+        let f = &self.ats.scene.frames[self.current.min(self.frame_count() - 1)];
+        f.camera.map(PictureMove::from_array).unwrap_or_default()
+    }
+
+    /// Накладывает на камеру текущего кадра жест: сдвиг (dx, dy) в единицах сцены, масштаб `k`
+    /// и поворот в градусах вокруг точки (px, py) итогового кадра.
+    pub fn transform_camera(&mut self, dx: f32, dy: f32, k: f32, rot_deg: f32, px: f32, py: f32) -> Result<(), String> {
+        if !(k.is_finite() && k > 0.0 && dx.is_finite() && dy.is_finite() && rot_deg.is_finite()) {
+            return Err("некорректный жест камеры".into());
+        }
+        let cur = picture_move_matrix(&self.camera());
+        let delta = Affine::IDENTITY.post_scale(k, k, px, py).post_rotate(rot_deg, px, py).post_translate(dx, dy);
+        let m = cur.then(&delta);
+        let scale = (m.a as f64).hypot(m.b as f64) as f32;
+        if scale < 0.05 || scale > 20.0 {
+            return Ok(());
+        }
+        let rotate = (m.b as f64).atan2(m.a as f64).to_degrees() as f32;
+        let pm = PictureMove { scale, rotate, tx: m.tx, ty: m.ty };
+        self.frame_mut().camera = Some([pm.scale as f64, pm.rotate as f64, pm.tx as f64, pm.ty as f64]);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.push_undo();
+        self.frame_mut().camera = Some([1.0, 0.0, 0.0, 0.0]);
+        self.changed();
+    }
+
+    // ----- отмена и повтор -----
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(s) = self.undo.pop() else { return false };
+        let now = self.snapshot();
+        self.redo.push(now);
+        self.ats.scene.frames = s.frames;
+        self.current = s.current.min(self.ats.scene.frames.len() - 1);
+        self.changed();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(s) = self.redo.pop() else { return false };
+        let now = self.snapshot();
+        self.undo.push(now);
+        self.ats.scene.frames = s.frames;
+        self.current = s.current.min(self.ats.scene.frames.len() - 1);
+        self.changed();
+        true
+    }
+
+    // ----- отрисовка -----
+
+    /// Текущий ключевой кадр в редакторе.
+    pub fn render_edit(&mut self) -> Result<FrameRender, String> {
+        let i = self.current.min(self.frame_count() - 1);
+        let pf = key_frame(i, i, &self.ats.scene.frames[i])?;
+        let (w, h) = (self.ats.scene.width as f32, self.ats.scene.height as f32);
+        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files))
+    }
+
+    fn ensure_timeline(&mut self) -> Result<(), String> {
+        if self.timeline.is_none() {
+            self.timeline = Some(build_timeline(&self.ats.scene)?);
+        }
+        Ok(())
+    }
+
+    pub fn playback_len(&mut self) -> Result<usize, String> {
+        self.ensure_timeline()?;
+        Ok(self.timeline.as_ref().map_or(0, |t| t.len()))
+    }
+
+    /// Кадр воспроизведения: ключевые и промежуточные, с камерой.
+    pub fn render_playback(&mut self, i: usize) -> Result<FrameRender, String> {
+        self.ensure_timeline()?;
+        let t = self.timeline.as_ref().ok_or("нет таймлайна")?;
+        let pf = t.frames.get(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?.clone();
+        let (w, h) = (t.width, t.height);
+        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files))
+    }
+
+    /// Ключевой кадр, к которому относится кадр воспроизведения `i` (для подсветки в ленте).
+    pub fn playback_key_index(&mut self, i: usize) -> Result<usize, String> {
+        self.ensure_timeline()?;
+        let t = self.timeline.as_ref().ok_or("нет таймлайна")?;
+        Ok(t.frames.get(i).map_or(0, |f| f.key_index))
+    }
+
+    /// PNG картинки по идентификатору из `RenderItem::image` (`ключ|файл`).
+    pub fn image(&mut self, id: &str) -> Option<Vec<u8>> {
+        let (key, bm) = id.split_once('|')?;
+        let item = self.lib.item_for(key, &self.ats.files)?;
+        item.image(bm).map(|b| b.to_vec())
+    }
+
+    // ----- состояние для интерфейса -----
+
+    pub fn state_json(&self) -> Value {
+        let i = self.current.min(self.frame_count() - 1);
+        let f = &self.ats.scene.frames[i];
+        let units: Vec<Value> = f
+            .units
+            .iter()
+            .map(|u| {
+                json!({
+                    "name": u.name,
+                    "flipped": u.flipped,
+                    "scale": u.scale,
+                    "alpha": u.alpha,
+                    "arrange": u.arrange
+                })
+            })
+            .collect();
+        let packs: Vec<Value> = self
+            .lib
+            .packs()
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "human_name": p.human_name,
+                    "items": p.items.iter().map(|(s, full, set)| json!({"sname": s, "fullname": full, "set": set})).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let cam = self.camera();
+        json!({
+            "name": self.name,
+            "width": self.ats.scene.width,
+            "height": self.ats.scene.height,
+            "interframes": self.ats.scene.interframes,
+            "frames": self.frame_count(),
+            "current": i,
+            "units": units,
+            "packs": packs,
+            "camera": [cam.scale, cam.rotate, cam.tx, cam.ty],
+            "can_undo": self.can_undo(),
+            "can_redo": self.can_redo(),
+            "dirty": self.dirty
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dc_formats::ats::Unit as SUnit;
+
+    fn arm_unit(name: &str) -> SUnit {
+        let mk = |id: i64, x: f64, y: f64, par: Option<i64>, base: bool| {
+            let mut attrs = BTreeMap::new();
+            if base {
+                attrs.insert("base".to_string(), "true".to_string());
+            }
+            Point { id, x, y, parent: par, attrs }
+        };
+        SUnit {
+            name: name.into(),
+            kind: Some("unit".into()),
+            flipped: false,
+            arrange: 1,
+            scale: 1.0,
+            alpha: 1.0,
+            state: Some(0),
+            points: vec![mk(1, 100.0, 100.0, None, true), mk(2, 110.0, 100.0, Some(1), false), mk(3, 120.0, 100.0, Some(2), false)],
+            attrs: BTreeMap::new(),
+        }
+    }
+
+    fn session_with_unit() -> Session {
+        let mut s = Session::new_scene(480.0, 320.0, "t");
+        s.ats.scene.frames[0].units.push(arm_unit("p:arm"));
+        s
+    }
+
+    #[test]
+    fn new_scene_saves_and_reopens() {
+        let mut s = Session::new_scene(480.0, 320.0, "Мой мультик");
+        let bytes = s.save().unwrap();
+        let again = Session::open(&bytes, "x").unwrap();
+        assert_eq!(again.name, "Мой мультик");
+        assert_eq!(again.frame_count(), 1);
+        assert_eq!(again.ats.scene.version_code, SCENE_VERSION_CODE);
+    }
+
+    #[test]
+    fn frames_are_added_deleted_and_renumbered() {
+        let mut s = session_with_unit();
+        s.add_frame();
+        s.add_frame();
+        assert_eq!((s.frame_count(), s.current), (3, 2));
+        assert_eq!(s.ats.scene.frames.iter().map(|f| f.id).collect::<Vec<_>>(), vec![0, 1, 2]);
+        s.select_frame(0).unwrap();
+        s.delete_frame().unwrap();
+        assert_eq!(s.frame_count(), 2);
+        assert_eq!(s.ats.scene.frames[0].id, 0);
+        s.delete_frame().unwrap();
+        assert!(s.delete_frame().is_err(), "единственный кадр удалить нельзя");
+        assert!(s.select_frame(5).is_err());
+    }
+
+    #[test]
+    fn dragging_a_point_only_changes_the_current_frame_and_can_be_undone() {
+        let mut s = session_with_unit();
+        s.add_frame();
+        s.select_frame(0).unwrap();
+        s.begin_edit();
+        assert!(s.drag_point("p:arm", 2, 100.0, 130.0).unwrap());
+        let p = &s.ats.scene.frames[0].units[0].points[1];
+        assert!((p.x - 100.0).abs() < 1e-9 && (p.y - 110.0).abs() < 1e-9);
+        let other = &s.ats.scene.frames[1].units[0].points[1];
+        assert_eq!(other.x, 110.0, "соседний кадр не затронут");
+        assert!(s.undo());
+        assert_eq!(s.ats.scene.frames[0].units[0].points[1].x, 110.0);
+        assert!(s.redo());
+        assert!((s.ats.scene.frames[0].units[0].points[1].y - 110.0).abs() < 1e-9);
+        assert!(s.drag_point("нет такого", 1, 0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn flip_mirrors_points_around_the_base_and_toggles_the_flag() {
+        let mut s = session_with_unit();
+        s.flip_unit("p:arm").unwrap();
+        let u = &s.ats.scene.frames[0].units[0];
+        assert!(u.flipped);
+        assert!((u.points[2].x - 80.0).abs() < 1e-9);
+        s.flip_unit("p:arm").unwrap();
+        assert!((s.ats.scene.frames[0].units[0].points[2].x - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scale_unit_keeps_the_base_in_place() {
+        let mut s = session_with_unit();
+        s.scale_unit("p:arm", 2.0).unwrap();
+        let u = &s.ats.scene.frames[0].units[0];
+        assert!((u.scale - 2.0).abs() < 1e-6);
+        assert!((u.points[0].x - 100.0).abs() < 1e-6);
+        assert!((u.points[2].x - 140.0).abs() < 1e-3);
+        assert!(s.scale_unit("p:arm", -1.0).is_err());
+    }
+
+    #[test]
+    fn camera_gestures_compose_and_decompose_exactly() {
+        let mut s = Session::new_scene(480.0, 320.0, "c");
+        s.transform_camera(10.0, 20.0, 1.0, 0.0, 0.0, 0.0).unwrap();
+        let c = s.camera();
+        assert!((c.tx - 10.0).abs() < 1e-4 && (c.ty - 20.0).abs() < 1e-4 && (c.scale - 1.0).abs() < 1e-5);
+        // масштаб вокруг центра кадра оставляет центр на месте
+        s.reset_camera();
+        s.transform_camera(0.0, 0.0, 2.0, 0.0, 240.0, 160.0).unwrap();
+        let c = s.camera();
+        assert!((c.scale - 2.0).abs() < 1e-5);
+        let m = picture_move_matrix(&c);
+        let (x, y) = m.apply(240.0, 160.0);
+        assert!((x - 240.0).abs() < 1e-3 && (y - 160.0).abs() < 1e-3);
+        // поворот на 90 градусов
+        s.reset_camera();
+        s.transform_camera(0.0, 0.0, 1.0, 90.0, 0.0, 0.0).unwrap();
+        assert!((s.camera().rotate - 90.0).abs() < 1e-3);
+        assert!(s.transform_camera(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn camera_is_per_frame() {
+        let mut s = Session::new_scene(480.0, 320.0, "c");
+        s.add_frame();
+        s.transform_camera(50.0, 0.0, 1.0, 0.0, 0.0, 0.0).unwrap();
+        s.select_frame(0).unwrap();
+        assert_eq!(s.camera().tx, 0.0);
+        s.select_frame(1).unwrap();
+        assert!((s.camera().tx - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn playback_has_inbetween_frames_and_camera_moves_between_keys() {
+        let mut s = Session::new_scene(480.0, 320.0, "c");
+        s.ats.scene.interframes = 3;
+        s.add_frame();
+        s.transform_camera(40.0, 0.0, 1.0, 0.0, 0.0, 0.0).unwrap();
+        assert_eq!(s.playback_len().unwrap(), 5);
+        let mid = s.render_playback(2).unwrap();
+        assert!((mid.camera[4] - 20.0).abs() < 1e-3, "{:?}", mid.camera);
+        assert_eq!(s.playback_key_index(1).unwrap(), 0);
+        assert_eq!(s.playback_key_index(4).unwrap(), 1);
+        // правка сбрасывает таймлайн
+        s.transform_camera(40.0, 0.0, 1.0, 0.0, 0.0, 0.0).unwrap();
+        let end = s.render_playback(4).unwrap();
+        assert!((end.camera[4] - 80.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn state_json_describes_the_current_frame() {
+        let mut s = session_with_unit();
+        s.add_frame();
+        let st = s.state_json();
+        assert_eq!(st["frames"], 2);
+        assert_eq!(st["current"], 1);
+        assert_eq!(st["units"][0]["name"], "p:arm");
+        assert_eq!(st["can_undo"], true);
+        assert_eq!(st["can_redo"], false);
+    }
+
+    #[test]
+    fn unique_names_get_hash_suffixes() {
+        let s = session_with_unit();
+        assert_eq!(s.unique_name("p:arm"), "p:arm#1");
+        assert_eq!(s.unique_name("q:other"), "q:other");
+    }
+
+    #[test]
+    fn undo_stack_is_limited() {
+        let mut s = session_with_unit();
+        for _ in 0..(MAX_UNDO + 20) {
+            s.begin_edit();
+        }
+        assert_eq!(s.undo.len(), MAX_UNDO);
+    }
+
+    #[test]
+    fn removing_a_unit_removes_it_from_following_frames_only() {
+        let mut s = session_with_unit();
+        s.add_frame();
+        s.add_frame();
+        s.select_frame(1).unwrap();
+        s.remove_unit("p:arm").unwrap();
+        assert_eq!(s.ats.scene.frames[0].units.len(), 1);
+        assert_eq!(s.ats.scene.frames[1].units.len(), 0);
+        assert_eq!(s.ats.scene.frames[2].units.len(), 0);
+        assert!(s.remove_unit("p:arm").is_err());
+    }
+}

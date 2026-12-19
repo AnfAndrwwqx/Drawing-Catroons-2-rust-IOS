@@ -66,7 +66,7 @@ pub fn playback_length(keys: usize, interframes: usize) -> usize {
     }
 }
 
-fn key_frame(index: usize, key_index: usize, f: &Frame) -> Result<PlayFrame, String> {
+pub fn key_frame(index: usize, key_index: usize, f: &Frame) -> Result<PlayFrame, String> {
     let mut units = Vec::with_capacity(f.units.len());
     for u in &f.units {
         units.push(PlayUnit {
