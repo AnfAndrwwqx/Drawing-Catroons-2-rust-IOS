@@ -39,7 +39,9 @@ jobs:
           restore-keys: ios-rust-
 
       - name: Собрать ядро Rust для iPhone
-        run: cargo build -p dc-ffi --release --target aarch64-apple-ios 2>&1 | tee rust-ios.log
+        run: |
+          set -o pipefail
+          cargo build -p dc-ffi --release --target aarch64-apple-ios 2>&1 | tee rust-ios.log
 
       - name: Установить xcodegen
         run: brew install xcodegen
@@ -51,10 +53,18 @@ jobs:
       - name: Собрать приложение без подписи
         working-directory: ios
         run: |
-          xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
-            -sdk iphoneos -configuration Release \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath build clean build 2>&1 | tee xcode.log
+          # Без pipefail ошибка xcodebuild пряталась за `tee`: шаг «проходил», а .app
+          # оставался без исполняемого файла. Поэтому сборка пишется в файл, а код возврата
+          # проверяется явно.
+          set -o pipefail
+          if ! xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
+              -sdk iphoneos -configuration Release \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+              -derivedDataPath build clean build > xcode.log 2>&1; then
+            echo "=== сборка упала, последние строки ==="
+            tail -40 xcode.log
+            exit 1
+          fi
 
       # Для отладки размеров: аннотации видно через API даже там, где логи недоступны.
       - name: Размеры сборки
