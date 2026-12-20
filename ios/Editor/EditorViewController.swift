@@ -2,7 +2,7 @@ import UIKit
 
 /// Экран редактора в раскладке оригинала: слева панель (меню, ПУСК, ДОБАВИТЬ, РЕДАКТ., РЕД. КАДР, ОТМЕНА)
 /// и выезжающая панель действий, по центру холст, справа лента кадров со стрелками.
-/// Все панели и холст — отдельные вью, поэтому одним пальцем можно жать кнопки, а другим двигать холст.
+/// Все панели и холст -- отдельные вью, поэтому одним пальцем можно жать кнопки, а другим двигать холст.
 final class EditorViewController: UIViewController, SceneCanvasDelegate {
     private enum Tab { case none, props, frame }
 
@@ -29,7 +29,7 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     private var frameButton: IconButton!
     private var undoButton: IconButton!
 
-    private var tab: Tab = .none
+    private var selectedTab: Tab = .none
     private var mode: EditMode = .pose
 
     init(editor: Editor, fileURL: URL) {
@@ -278,7 +278,7 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             $0.removeFromSuperview()
         }
         let hasUnit = canvas.selectedUnit != nil
-        switch tab {
+        switch selectedTab {
         case .none:
             break
         case .props:
@@ -311,7 +311,7 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             addPanelButton("КОПИРОВАТЬ", "frame_ops_copy", #selector(copyFrameTapped), enabled: true)
             addPanelButton("ВСТАВИТЬ", "frame_ops_paste", #selector(pasteFrameTapped), enabled: canPaste)
         }
-        panelWidth.constant = tab == .none ? 0 : 96
+        panelWidth.constant = selectedTab == .none ? 0 : 96
     }
 
     private func addPanelButton(_ title: String, _ iconName: String, _ action: Selector, enabled: Bool) {
@@ -329,8 +329,8 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
         guard let st = editor.state else { return }
         undoButton.isEnabled = st.can_undo
         insertButton.isSelected = false
-        propsButton.isSelected = tab == .props
-        frameButton.isSelected = tab == .frame
+        propsButton.isSelected = selectedTab == .props
+        frameButton.isSelected = selectedTab == .frame
         frameStrip.count = st.frames
         frameStrip.current = st.current
         rebuildPanel()
@@ -436,12 +436,12 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     // MARK: - Вкладки левой панели
 
     @objc private func propsTapped() {
-        tab = tab == .props ? .none : .props
+        selectedTab = selectedTab == .props ? .none : .props
         refreshUI()
     }
 
     @objc private func frameTabTapped() {
-        tab = tab == .frame ? .none : .frame
+        selectedTab = selectedTab == .frame ? .none : .frame
         refreshUI()
     }
 
