@@ -84,6 +84,27 @@ jobs:
             | grep -E "error(\[|:)|^error|BUILD FAILED|The following build commands failed" \
             | head -25 | while IFS= read -r line; do echo "::error::$line"; done
 
+      # Полная диагностика уходит комментарием к коммиту: его можно прочитать через API,
+      # даже когда логи прогона недоступны.
+      - name: Диагностика сборки
+        if: always()
+        working-directory: ios
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APP=build/Build/Products/Release-iphoneos/CartoonStudio.app
+          {
+            echo "run: $GITHUB_RUN_ID, sha: $GITHUB_SHA, ветка: $GITHUB_REF_NAME"
+            echo; echo "## продукты сборки"; find build/Build/Products -maxdepth 2 | head -30
+            echo; echo "## содержимое .app"; ls -la "$APP" 2>&1 | head -40
+            echo; echo "## Info.plist"; plutil -p "$APP/Info.plist" 2>/dev/null | head -25
+            echo; echo "## ключевые строки xcode.log"; grep -E "CompileSwift|Ld |error:|BUILD SUCCEEDED|BUILD FAILED|no sources|Signing" xcode.log 2>/dev/null | tail -40
+            echo; echo "## настройки сборки"; xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio -sdk iphoneos -showBuildSettings 2>/dev/null | grep -E "PRODUCT_NAME|EXECUTABLE_NAME|SWIFT_VERSION|OTHER_LDFLAGS|LIBRARY_SEARCH_PATHS|SWIFT_OBJC_BRIDGING_HEADER|GENERATE_INFOPLIST_FILE|ARCHS"
+            echo; echo "## project.yml"; sed -n 1,40p project.yml
+          } > /tmp/diag.txt 2>&1 || true
+          echo "диагностика: $(wc -c < /tmp/diag.txt) байт"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@/tmp/diag.txt >/dev/null && echo "комментарий добавлен"
+
       - name: Замер .ipa
         working-directory: ios
         run: echo "::warning::ipa=$(stat -f%z CartoonStudio-check.ipa) байт"
