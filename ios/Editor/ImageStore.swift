@@ -110,6 +110,8 @@ final class ImageStore {
             e.lastUsed = tick
             entries[id] = e
             let maxDim = max(e.natural.width, e.natural.height)
+            // Важно: желаемый размер тоже режем по `maxSide`, иначе для большой картинки
+            // условие «нужно больше» не выполнится никогда и она будет декодироваться каждый кадр.
             let want = min(ImageStore.bucket(Int(maxDim * min(max(scale, 0.01), 4))), ImageStore.maxSide)
             if e.maxPixel != 0, e.maxPixel < want, CGFloat(e.maxPixel) < maxDim {
                 request(id, wantPixels: want, scale: scale)
@@ -123,7 +125,7 @@ final class ImageStore {
     }
 
     private func request(_ id: UInt32, wantPixels: Int?, scale: CGFloat) {
-        if let p = pending[id], let w = wantPixels, p >= w { return }
+        if let p = pending[id], let w = wantPixels, p >= min(w, ImageStore.maxSide) { return }
         guard let data = editor?.imageData(id: id) else {
             failed.insert(id)
             return

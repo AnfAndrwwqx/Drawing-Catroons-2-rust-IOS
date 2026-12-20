@@ -355,10 +355,11 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         let camScale = through ? CGFloat(hypot(f.camera.a, f.camera.b)) : 1
         let baseScale = viewScale * camScale * screenScale
 
-        // Фон: картинка (если у кадра фон-файл) или цвет. Фон двигается своей матрицей.
-        bgLayer.setAffineTransform(f.bgMatrix)
+        // Фон: картинка (если у кадра фон-файл) или цвет. Картинка двигается своей матрицей,
+        // цвет заливки не двигаем — иначе за краем фона видно серый холст.
         store.beginFrame()
         if f.bgImageId != .max, let e = store.get(f.bgImageId, scale: baseScale) {
+            bgLayer.setAffineTransform(f.bgMatrix)
             if bgImageId != f.bgImageId || bgMaxPixel != e.maxPixel {
                 bgLayer.contents = e.image
                 bgLayer.bounds = CGRect(origin: .zero, size: e.natural)
@@ -368,6 +369,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
             bgLayer.backgroundColor = nil
         } else {
             bgLayer.contents = nil
+            bgLayer.setAffineTransform(.identity)
             bgLayer.bounds = CGRect(origin: .zero, size: size)
             bgLayer.backgroundColor = SceneCanvasView.cgColor(f.bgARGB)
             bgImageId = .max
