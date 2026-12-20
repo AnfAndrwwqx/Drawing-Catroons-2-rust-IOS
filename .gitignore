@@ -1,0 +1,27 @@
+# Сборка Rust
+/target/
+
+# Xcode: проект генерируется xcodegen, сборка — локальная
+ios/CartoonStudio.xcodeproj/
+ios/build/
+ios/*.ipa
+*.ipa
+
+# Исходники оригинального приложения и разбор APK — не публикуем
+*.apk
+*.xapk
+*.apks
+*.dex
+*.smali
+*.jar
+apk-unpacked/
+decoded/
+
+# Контент мультфильмов (модели, паки, сцены) — чужой, в репозиторий не кладём
+*.ats
+*.atp
+*.ati
+assets/
+
+# Мусор
+.DS_Store
