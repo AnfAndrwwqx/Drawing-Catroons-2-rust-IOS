@@ -47,6 +47,29 @@ pub extern "C" fn dc_log_clear() {
     dc_log::clear();
 }
 
+/// Писать журнал ещё и в файл (в конец). Старый большой файл уедет в `<путь>.old`.
+/// Освобождать ничего не нужно; пустая строка выключает запись.
+///
+/// # Safety
+/// `path` — корректная C-строка или null.
+#[no_mangle]
+pub unsafe extern "C" fn dc_log_set_file(path: *const c_char) -> bool {
+    let p = if path.is_null() { String::new() } else { from_c(path) };
+    match dc_log::set_file(&p) {
+        Ok(()) => true,
+        Err(e) => {
+            dc_log::warn("log", format!("Файл журнала не открыт: {e}"));
+            false
+        }
+    }
+}
+
+/// Выключить запись журнала в файл.
+#[no_mangle]
+pub extern "C" fn dc_log_disable_file() {
+    dc_log::disable_file();
+}
+
 /// Записать сообщение из Swift в общий дев-лог.
 ///
 /// # Safety
@@ -90,6 +113,24 @@ fn serde_json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Не дать панике Rust уронить всё приложение: ловим её на границе C и возвращаем ошибку.
+fn caught<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "неизвестная ошибка".to_string()
+            };
+            dc_log::error("panic", format!("Сбой в {what}: {msg}"));
+            None
+        }
+    }
 }
 
 fn leak_bytes(v: Vec<u8>, out_len: *mut usize) -> *mut u8 {
@@ -149,12 +190,14 @@ pub unsafe extern "C" fn dc_editor_add_pack(e: *mut DcEditor, bytes: *const u8, 
     if bytes.is_null() {
         return err_json("нет данных");
     }
-    match s.lib.add_pack(std::slice::from_raw_parts(bytes, len)) {
-        Ok(name) => to_c(format!("{{\"ok\":true,\"name\":{}}}", serde_json_string(&name))),
-        Err(e) => {
-            dc_log::error("editor", format!("Пак не добавлен: {e}"));
-            err_json(&e)
+    let data = std::slice::from_raw_parts(bytes, len);
+    match caught("add_pack", || s.lib.add_pack(data)) {
+        Some(Ok(name)) => to_c(format!("{{\"ok\":true,\"name\":{}}}", serde_json_string(&name))),
+        Some(Err(err)) => {
+            dc_log::error("editor", format!("Пак не добавлен: {err}"));
+            err_json(&err)
         }
+        None => err_json("сбой разбора пака, подробности в дев-логе"),
     }
 }
 
@@ -165,14 +208,21 @@ pub unsafe extern "C" fn dc_editor_add_pack(e: *mut DcEditor, bytes: *const u8, 
 #[no_mangle]
 pub unsafe extern "C" fn dc_editor_exec(e: *mut DcEditor, cmd: *const c_char) -> *mut c_char {
     let Some(s) = editor(e) else { return err_json("нет сессии") };
-    to_c(dc_editor::api::exec(s, &from_c(cmd)))
+    let cmd = from_c(cmd);
+    match caught("exec", || dc_editor::api::exec(s, &cmd)) {
+        Some(out) => to_c(out),
+        None => err_json("сбой в ядре, подробности в дев-логе"),
+    }
 }
 
 /// Кадр в виде JSON: `mode` 0 — ключевой кадр редактора, 1 — кадр воспроизведения `index`.
 #[no_mangle]
 pub extern "C" fn dc_editor_render(e: *mut DcEditor, mode: i32, index: i32) -> *mut c_char {
     let Some(s) = editor(e) else { return err_json("нет сессии") };
-    to_c(dc_editor::api::render_json(s, mode, index.max(0) as usize))
+    match caught("render", || dc_editor::api::render_json(s, mode, index.max(0) as usize)) {
+        Some(out) => to_c(out),
+        None => err_json("сбой отрисовки, подробности в дев-логе"),
+    }
 }
 
 /// PNG картинки по идентификатору из кадра. Вернёт null, если нет. Освободить `dc_bytes_free`.
@@ -195,12 +245,13 @@ pub unsafe extern "C" fn dc_editor_image(e: *mut DcEditor, id: *const c_char, ou
 #[no_mangle]
 pub unsafe extern "C" fn dc_editor_save(e: *mut DcEditor, out_len: *mut usize) -> *mut u8 {
     let Some(s) = editor(e) else { return std::ptr::null_mut() };
-    match s.save() {
-        Ok(b) => leak_bytes(b, out_len),
-        Err(e) => {
-            dc_log::error("editor", format!("Не удалось сохранить сцену: {e}"));
+    match caught("save", || s.save()) {
+        Some(Ok(b)) => leak_bytes(b, out_len),
+        Some(Err(err)) => {
+            dc_log::error("editor", format!("Не удалось сохранить сцену: {err}"));
             std::ptr::null_mut()
         }
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -213,12 +264,13 @@ pub unsafe extern "C" fn dc_editor_save(e: *mut DcEditor, out_len: *mut usize) -
 #[no_mangle]
 pub unsafe extern "C" fn dc_editor_render_bin(e: *mut DcEditor, mode: i32, index: i32, out_len: *mut usize) -> *mut u8 {
     let Some(s) = editor(e) else { return std::ptr::null_mut() };
-    match dc_editor::api::render_bin(s, mode, index.max(0) as usize) {
-        Ok(b) => leak_bytes(b, out_len),
-        Err(err) => {
+    match caught("render_bin", || dc_editor::api::render_bin(s, mode, index.max(0) as usize)) {
+        Some(Ok(b)) => leak_bytes(b, out_len),
+        Some(Err(err)) => {
             dc_log::warn("editor", format!("Кадр не построен: {err}"));
             std::ptr::null_mut()
         }
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -241,9 +293,9 @@ pub extern "C" fn dc_editor_name(e: *mut DcEditor, kind: i32, id: u32) -> *mut c
 #[no_mangle]
 pub unsafe extern "C" fn dc_editor_image_by_id(e: *mut DcEditor, id: u32, out_len: *mut usize) -> *mut u8 {
     let Some(s) = editor(e) else { return std::ptr::null_mut() };
-    match s.image_by_id(id) {
-        Some(b) => leak_bytes(b, out_len),
-        None => std::ptr::null_mut(),
+    match caught("image_by_id", || s.image_by_id(id)) {
+        Some(Some(b)) => leak_bytes(b, out_len),
+        _ => std::ptr::null_mut(),
     }
 }
 

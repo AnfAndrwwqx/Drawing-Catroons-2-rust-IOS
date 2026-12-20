@@ -1,0 +1,143 @@
+name: Проверка iOS
+
+# Собирает приложение под iPhone без подписи на каждый PR и по кнопке.
+# Нужен, чтобы ошибки Swift (а не только Rust) ловились до мержа в main.
+# Релиз не создаёт: .ipa просто лежит в артефактах прогона.
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches-ignore: [main]
+    paths:
+      - "ios/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - ".github/workflows/ios-check.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Кэш сборки Rust
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ios-rust-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: ios-rust-
+
+      - name: Собрать ядро Rust для iPhone
+        run: |
+          set -o pipefail
+          cargo build -p dc-ffi --release --target aarch64-apple-ios 2>&1 | tee rust-ios.log
+
+      - name: Установить xcodegen
+        run: brew install xcodegen
+
+      - name: Создать проект Xcode
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Собрать приложение без подписи
+        working-directory: ios
+        run: |
+          # Без pipefail ошибка xcodebuild пряталась за `tee`: шаг «проходил», а .app
+          # оставался без исполняемого файла. Поэтому сборка пишется в файл, а код возврата
+          # проверяется явно.
+          set -o pipefail
+          if ! xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
+              -sdk iphoneos -configuration Release \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+              -derivedDataPath build clean build > xcode.log 2>&1; then
+            echo "=== сборка упала, последние строки ==="
+            tail -40 xcode.log
+            exit 1
+          fi
+
+      # Для отладки размеров: аннотации видно через API даже там, где логи недоступны.
+      - name: Размеры сборки
+        working-directory: ios
+        run: |
+          APP=build/Build/Products/Release-iphoneos/CartoonStudio.app
+          BIN="$APP/CartoonStudio"
+          SIZE_APP=$(du -sk "$APP" | cut -f1)
+          SIZE_BIN=$(stat -f%z "$BIN" 2>/dev/null || echo 0)
+          SIZE_RUST=$(stat -f%z ../target/aarch64-apple-ios/release/libdc_ffi.a 2>/dev/null || echo 0)
+          FILES=$(find "$APP" -type f | wc -l | tr -d ' ')
+          ARCH=$(lipo -info "$BIN" 2>/dev/null || echo "нет бинарника")
+          echo "::warning::app=$SIZE_APP КБ, бинарник=$SIZE_BIN байт, rust=$SIZE_RUST байт, файлов=$FILES, $ARCH"
+
+      - name: Завернуть в .ipa
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CartoonStudio.app Payload/
+          zip -qr CartoonStudio-check.ipa Payload
+
+      # Ошибки компиляции видны аннотациями: их можно прочитать через API, даже без логов.
+      - name: Ошибки в аннотации
+        if: failure()
+        run: |
+          cat rust-ios.log ios/xcode.log 2>/dev/null \
+            | grep -E "error(\[|:)|^error|BUILD FAILED|The following build commands failed" \
+            | head -25 | while IFS= read -r line; do echo "::error::$line"; done
+
+      # Полная диагностика уходит комментарием к коммиту: его можно прочитать через API,
+      # даже когда логи прогона недоступны.
+      - name: Диагностика сборки (только при падении)
+        if: failure()
+        working-directory: ios
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APP=build/Build/Products/Release-iphoneos/CartoonStudio.app
+          {
+            echo "run: $GITHUB_RUN_ID, sha: $GITHUB_SHA, ветка: $GITHUB_REF_NAME"
+            echo; echo "## продукты сборки"; find build/Build/Products -maxdepth 2 | head -30
+            echo; echo "## содержимое .app"; ls -la "$APP" 2>&1 | head -40
+            echo; echo "## Info.plist"; plutil -p "$APP/Info.plist" 2>/dev/null | head -25
+            echo; echo "## rust-ios.log (хвост)"; tail -80 ../rust-ios.log 2>/dev/null
+            echo; echo "## ключевые строки xcode.log"; grep -E "CompileSwift|Ld |error:|BUILD SUCCEEDED|BUILD FAILED|no sources|Signing" xcode.log 2>/dev/null | tail -40
+            echo; echo "## настройки сборки"; xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio -sdk iphoneos -showBuildSettings 2>/dev/null | grep -E "PRODUCT_NAME|EXECUTABLE_NAME|SWIFT_VERSION|OTHER_LDFLAGS|LIBRARY_SEARCH_PATHS|SWIFT_OBJC_BRIDGING_HEADER|GENERATE_INFOPLIST_FILE|ARCHS"
+            echo; echo "## project.yml"; sed -n 1,40p project.yml
+          } > /tmp/diag.txt 2>&1 || true
+          ls -l ../rust-ios.log >> /tmp/diag.txt 2>&1 || true
+          echo "диагностика: $(wc -c < /tmp/diag.txt) байт"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@/tmp/diag.txt >/dev/null && echo "комментарий добавлен"
+
+      - name: Замер .ipa
+        working-directory: ios
+        run: echo "::warning::ipa=$(stat -f%z CartoonStudio-check.ipa) байт"
+
+      - name: Отдать .ipa как артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: CartoonStudio-ipa
+          path: ios/CartoonStudio-check.ipa
+          if-no-files-found: error
+
+      # Каждая сборка с ветки тоже попадает в Releases — оттуда .ipa качается без входа в GitHub.
+      - name: Опубликовать .ipa в Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: check-${{ github.run_number }}
+          name: Сборка с ветки ${{ github.ref_name }} (#${{ github.run_number }})
+          prerelease: true
+          files: ios/CartoonStudio-check.ipa
+          body: |
+            Сборка без подписи с ветки `${{ github.ref_name }}`, коммит `${{ github.sha }}`.
+
+            Установка: подписать своим Apple ID (Sideloadly / AltStore) — см. `docs/dev.md`.
+          fail_on_unmatched_files: true

@@ -591,6 +591,10 @@ impl Session {
     /// PNG картинки по строке `ключ|файл`.
     pub fn image(&mut self, id: &str) -> Option<Vec<u8>> {
         let (key, bm) = id.split_once('|')?;
+        // Фон сцены (`bg="картинка.png"`) лежит в корне контейнера сцены, а не в модели.
+        if key == "@scene" {
+            return self.ats.files.get(bm).cloned();
+        }
         let item = self.lib.item_for(key, &self.ats.files)?;
         item.image(bm).map(|b| b.to_vec())
     }

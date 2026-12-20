@@ -3,6 +3,7 @@
 #define DC_FFI_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 void dc_init(void);
 // min_level: 0 debug, 1 info, 2 warn, 3 error. Результат освободить через dc_log_free_string.
@@ -10,6 +11,10 @@ char *dc_log_snapshot_json(uint8_t min_level);
 void dc_log_free_string(char *p);
 void dc_log_clear(void);
 void dc_log_write(uint8_t level, const char *source, const char *message);
+// Писать журнал ещё и в файл (в конец). Старый большой файл уезжает в "<путь>.old".
+// Пустая строка выключает запись. Возвращает false, если файл не открылся.
+bool dc_log_set_file(const char *path);
+void dc_log_disable_file(void);
 
 // ----- редактор сцены -----
 typedef struct DcEditor DcEditor;

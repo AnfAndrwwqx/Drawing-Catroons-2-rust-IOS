@@ -63,6 +63,8 @@ struct DevLogView: View {
     @State private var level: DevLogLevel = .debug
     @State private var search = ""
     @State private var autoScroll = true
+    @State private var logKB = 0
+    @State private var crashKB = 0
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var shown: [DevLogEntry] {
@@ -125,11 +127,39 @@ struct DevLogView: View {
                 }
                 Button("Очистить", role: .destructive) { model.clear() }
             }
+
+            // Файлы журнала лежат в «Документах/DevLog»: их видно в приложении «Файлы»
+            // и можно отправить разработчику прямо отсюда.
+            HStack(spacing: 12) {
+                Text("app.log \(logKB) КБ")
+                    .font(.caption2).foregroundColor(.secondary)
+                ShareLink(item: Diagnostics.logURL) {
+                    Text("Файл журнала").font(.caption2)
+                }
+                if crashKB > 0 {
+                    Text("crash.log \(crashKB) КБ")
+                        .font(.caption2).foregroundColor(Color(red: 0.91, green: 0.36, blue: 0.39))
+                    ShareLink(item: Diagnostics.crashURL) {
+                        Text("Аварии").font(.caption2)
+                    }
+                }
+                Spacer()
+            }
         }
         .padding()
         .background(Color(red: 0.098, green: 0.11, blue: 0.133))
-        .onAppear { model.reload(minLevel: level) }
-        .onReceive(timer) { _ in model.reload(minLevel: level) }
+        .onAppear {
+            model.reload(minLevel: level)
+            let sizes = Diagnostics.fileSizes()
+            logKB = sizes.log
+            crashKB = sizes.crash
+        }
+        .onReceive(timer) { _ in
+            model.reload(minLevel: level)
+            let sizes = Diagnostics.fileSizes()
+            logKB = sizes.log
+            crashKB = sizes.crash
+        }
         .onChange(of: level) { model.reload(minLevel: $0) }
     }
 }

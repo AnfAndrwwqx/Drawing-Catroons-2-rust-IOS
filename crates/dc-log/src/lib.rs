@@ -6,6 +6,9 @@
 //! а счётчик `dropped` показывает, сколько записей было вытеснено.
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -118,6 +121,10 @@ impl LogBuffer {
 // ---------- глобальный журнал ----------
 
 static GLOBAL: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
+/// Файл журнала (если включён). Отдельный замок: сначала буфер, потом файл — обратного порядка нет.
+static FILE: OnceLock<Mutex<Option<FileSink>>> = OnceLock::new();
+/// Сколько байт разрешено файлу журнала, прежде чем он начнёт заново.
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 fn global() -> MutexGuard<'static, LogBuffer> {
     GLOBAL
@@ -133,8 +140,80 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Файл журнала: пишет строки и сам следит за размером.
+pub struct FileSink {
+    file: File,
+}
+
+impl FileSink {
+    /// Открыть файл для дописывания. Если он больше [`MAX_FILE_BYTES`], старый уезжает в `<путь>.old`.
+    pub fn open(path: &str) -> Result<FileSink, String> {
+        let p = Path::new(path);
+        if let Some(dir) = p.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("каталог журнала: {e}"))?;
+            }
+        }
+        let big = std::fs::metadata(p).map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(false);
+        if big {
+            let old = format!("{path}.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(p, &old);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .map_err(|e| format!("файл журнала: {e}"))?;
+        Ok(FileSink { file })
+    }
+
+    pub fn write_line(&mut self, line: &str) {
+        let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.write_all(b"\n");
+        let _ = self.file.flush();
+    }
+}
+
+fn file_sink() -> &'static Mutex<Option<FileSink>> {
+    FILE.get_or_init(|| Mutex::new(None))
+}
+
+fn write_to_file(line: &str) {
+    let mut guard = file_sink().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(f) = guard.as_mut() {
+        f.write_line(line);
+    }
+}
+
+/// Начать писать журнал в файл (в конец). Старый файл сохраняется как `<путь>.old`,
+/// если он больше [`MAX_FILE_BYTES`]. Пустой путь выключает запись.
+pub fn set_file(path: &str) -> Result<(), String> {
+    let mut guard = file_sink().lock().unwrap_or_else(|p| p.into_inner());
+    if path.trim().is_empty() {
+        *guard = None;
+        return Ok(());
+    }
+    *guard = Some(FileSink::open(path)?);
+    Ok(())
+}
+
+/// Выключить запись в файл.
+pub fn disable_file() {
+    *file_sink().lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 pub fn log(level: Level, source: &str, message: impl Into<String>) {
-    global().push(level, source, message.into(), now_ms());
+    let message = message.into();
+    let time_ms = now_ms();
+    global().push(level, source, message.clone(), time_ms);
+    write_to_file(&format!(
+        "{} [{}] {}: {}",
+        format_time(time_ms),
+        level.as_str(),
+        source,
+        message
+    ));
 }
 
 pub fn debug(source: &str, message: impl Into<String>) {
@@ -294,6 +373,29 @@ mod tests {
         // 1 час 2 минуты 3 секунды 456 мс
         let ms = ((1 * 3600 + 2 * 60 + 3) * 1000 + 456) as u64;
         assert_eq!(format_time(ms), "01:02:03.456");
+    }
+
+    #[test]
+    fn file_sink_writes_lines_and_rotates() {
+        let dir = std::env::temp_dir().join("dc_log_test_file");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("app.log");
+        let p = path.to_string_lossy().to_string();
+        let mut sink = FileSink::open(&p).unwrap();
+        sink.write_line("[INFO] file-test: строка в файле");
+        drop(sink);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[INFO] file-test: строка в файле"), "{text}");
+        // большой файл при новом открытии уезжает в .old
+        let big = "x".repeat(MAX_FILE_BYTES as usize + 10);
+        std::fs::write(&path, &big).unwrap();
+        let mut sink = FileSink::open(&p).unwrap();
+        sink.write_line("[WARN] file-test: после ротации");
+        drop(sink);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("после ротации"), "{text}");
+        assert!(std::fs::read_to_string(format!("{p}.old")).unwrap().len() > 1000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

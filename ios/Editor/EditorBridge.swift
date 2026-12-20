@@ -29,6 +29,8 @@ struct BinFrame {
     var camera = CGAffineTransform.identity
     var bgMatrix = CGAffineTransform.identity
     var bgARGB: UInt32 = 0xFFFF_FFFF
+    /// Картинка фона (`@scene|файл`), если фон не цветом.
+    var bgImageId: UInt32 = .max
     var groups: [BinGroup] = []
     var handles: [BinHandle] = []
 }
@@ -69,13 +71,14 @@ private struct ByteReader {
 
 func parseBinFrame(_ base: UnsafeRawPointer, _ count: Int) -> BinFrame? {
     var r = ByteReader(base: base, count: count)
-    guard r.u32() == 0x3243_4443 else { return nil }
+    guard r.u32() == 0x3343_4443 else { return nil }
     var f = BinFrame()
     f.width = r.f32()
     f.height = r.f32()
     f.camera = r.matrix()
     f.bgMatrix = r.matrix()
     f.bgARGB = r.u32()
+    f.bgImageId = r.u32()
     let groupCount = Int(r.u32())
     guard r.ok, groupCount < 100_000 else { return nil }
     f.groups.reserveCapacity(groupCount)

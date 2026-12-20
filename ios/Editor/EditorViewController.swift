@@ -1,4 +1,5 @@
 import UIKit
+import SwiftUI
 
 /// Экран редактора в раскладке оригинала: слева панель (меню, ПУСК, ДОБАВИТЬ, РЕДАКТ., РЕД. КАДР, ОТМЕНА)
 /// и выезжающая панель действий, по центру холст, справа лента кадров со стрелками.
@@ -356,8 +357,16 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
 
     private func run(_ cmd: [String: Any]) {
         if canvas.isPlaying { canvas.stopPlayback() }
-        if let r = editor.exec(cmd), !r.ok {
-            toast(r.error ?? "Не получилось")
+        let op = cmd["op"] as? String ?? "?"
+        if let r = editor.exec(cmd) {
+            if !r.ok {
+                let why = r.error ?? "без причины"
+                devLog(2, "editor", "Команда «\(op)» не выполнена: \(why)")
+                toast(why)
+            }
+        } else {
+            devLog(3, "editor", "Команда «\(op)» без ответа ядра")
+            toast("Ядро не ответило, смотрите дев-лог")
         }
         canvas.reload()
         refreshUI()
@@ -568,6 +577,7 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             ("ФОН", "side_bg", #selector(drawerSoon)),
             ("КАМЕРА", "side_camera", #selector(drawerCamera)),
             ("ЭФФЕКТЫ", "side_tune", #selector(drawerSoon)),
+            ("ДЕВ-ЛОГ", "props_hint", #selector(drawerDevLog)),
             ("ВЫЙТИ", "props_close", #selector(drawerExit))
         ]
         let stack = UIStackView()
@@ -619,6 +629,13 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     @objc private func drawerSoon() {
         closeDrawer()
         toast("Эта функция появится позже")
+    }
+
+    /// Дев-лог прямо из редактора: удобно посмотреть, что происходит, не выходя из сцены.
+    @objc private func drawerDevLog() {
+        closeDrawer()
+        let host = UIHostingController(rootView: DevLogView())
+        present(host, animated: true)
     }
 
     @objc private func drawerCamera() {
@@ -695,6 +712,9 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     }
 
     func canvasSelectionChanged(_ unit: String?) {
+        if let unit = unit {
+            devLog(0, "editor", "Выбран предмет: \(unit), память \(Diagnostics.usedMemoryMB()) МБ")
+        }
         refreshUI()
     }
 
