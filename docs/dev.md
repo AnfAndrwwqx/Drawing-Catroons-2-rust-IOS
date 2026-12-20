@@ -34,6 +34,40 @@ xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
 * **Проверка iOS** (`.github/workflows/ios-check.yml`) — сборка приложения под iPhone без подписи
   на каждый PR и по кнопке; `.ipa` лежит в артефактах прогона. Ошибки Swift видно до мержа.
 
+## Как поставить .ipa на телефон
+
+**Важно:** `.ipa` из CI **не подписан** (`CODE_SIGNING_ALLOWED=NO`). iOS такой файл не примет
+сам по себе — его надо подписать своим Apple ID. Проще всего так:
+
+1. Скачать архив: вкладка **Actions** → нужный прогон → внизу **Artifacts** → `CartoonStudio-ipa`.
+   Внутри лежит `CartoonStudio-check.ipa` (архив в архиве — разархивировать оба).
+2. Подписать и установить одним из инструментов:
+   * **Sideloadly** (Windows/macOS) — перетащить `.ipa`, ввести Apple ID, «Start».
+     Самый простой путь без Mac.
+   * **AltStore / SideStore** — то же самое, но подпись обновляется по Wi-Fi.
+   * **Feather / ESign** на самом телефоне — нужен свой сертификат (`.p12` + профиль).
+   * **TrollStore** — подпись вообще не нужна, но только на уязвимых версиях iOS.
+3. На телефоне: «Настройки → Конфиденциальность и безопасность → **Режим разработчика**» → включить
+   (iOS 16+), затем «Настройки → Основные → VPN и управление устройством» → **доверять** профилю.
+
+Что учесть:
+
+* Бесплатный Apple ID: приложение живёт **7 дней**, потом переподписать (данные сцен при
+  переподписании не теряются, если bundle id тот же). Платный аккаунт разработчика — год.
+* `PRODUCT_BUNDLE_IDENTIFIER` в `ios/project.yml` — `com.example.cartoonstudio`. Для своего аккаунта
+  лучше поменять на уникальный (например `com.твойник.cartoonstudio`), иначе возможны конфликты
+  и «не удалось проверить приложение».
+* Finder и Apple Configurator неподписанный `.ipa` не установят (`ApplicationVerificationFailed`).
+
+**Если есть Mac с Xcode** — можно не возиться с подписью снаружи:
+
+```bash
+cd ios && xcodegen generate
+open CartoonStudio.xcodeproj
+```
+
+Выбрать свой Team в Signing & Capabilities, подключить iPhone и нажать Run.
+
 ## Дев-лог
 
 Всё, что пишет Rust (`dc_log::info/warn/error`) и Swift (`devLog(level, source, message)`),
