@@ -431,7 +431,7 @@ fn read_ats_inner(bytes: &[u8]) -> Result<Ats, String> {
         if f.is_dir() {
             continue;
         }
-        let name = crate::util::entry_name(f.name_raw(), f.name());
+        let name = crate::util::entry_name(f.name_raw());
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)
             .map_err(|e| format!("не удалось прочитать «{name}»: {e}"))?;
