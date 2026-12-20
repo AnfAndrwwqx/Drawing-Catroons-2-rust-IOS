@@ -108,6 +108,7 @@ jobs:
             echo; echo "## продукты сборки"; find build/Build/Products -maxdepth 2 | head -30
             echo; echo "## содержимое .app"; ls -la "$APP" 2>&1 | head -40
             echo; echo "## Info.plist"; plutil -p "$APP/Info.plist" 2>/dev/null | head -25
+            echo; echo "## rust-ios.log (хвост)"; tail -60 rust-ios.log 2>/dev/null
             echo; echo "## ключевые строки xcode.log"; grep -E "CompileSwift|Ld |error:|BUILD SUCCEEDED|BUILD FAILED|no sources|Signing" xcode.log 2>/dev/null | tail -40
             echo; echo "## настройки сборки"; xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio -sdk iphoneos -showBuildSettings 2>/dev/null | grep -E "PRODUCT_NAME|EXECUTABLE_NAME|SWIFT_VERSION|OTHER_LDFLAGS|LIBRARY_SEARCH_PATHS|SWIFT_OBJC_BRIDGING_HEADER|GENERATE_INFOPLIST_FILE|ARCHS"
             echo; echo "## project.yml"; sed -n 1,40p project.yml
