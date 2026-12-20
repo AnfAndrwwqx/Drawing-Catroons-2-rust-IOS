@@ -39,7 +39,7 @@ jobs:
           restore-keys: ios-rust-
 
       - name: Собрать ядро Rust для iPhone
-        run: cargo build -p dc-ffi --release --target aarch64-apple-ios
+        run: cargo build -p dc-ffi --release --target aarch64-apple-ios 2>&1 | tee rust-ios.log
 
       - name: Установить xcodegen
         run: brew install xcodegen
@@ -54,7 +54,7 @@ jobs:
           xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
             -sdk iphoneos -configuration Release \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath build clean build
+            -derivedDataPath build clean build 2>&1 | tee xcode.log
 
       - name: Завернуть в .ipa
         working-directory: ios
@@ -62,6 +62,14 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/CartoonStudio.app Payload/
           zip -qr CartoonStudio-check.ipa Payload
+
+      # Ошибки компиляции видны аннотациями: их можно прочитать через API, даже без логов.
+      - name: Ошибки в аннотации
+        if: failure()
+        run: |
+          cat rust-ios.log ios/xcode.log 2>/dev/null \
+            | grep -E "error(\[|:)|^error|BUILD FAILED|The following build commands failed" \
+            | head -25 | while IFS= read -r line; do echo "::error::$line"; done
 
       - name: Отдать .ipa как артефакт
         uses: actions/upload-artifact@v4

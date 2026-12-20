@@ -122,7 +122,7 @@ impl LogBuffer {
 
 static GLOBAL: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
 /// Файл журнала (если включён). Отдельный замок: сначала буфер, потом файл — обратного порядка нет.
-static FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+static FILE: OnceLock<Mutex<Option<FileSink>>> = OnceLock::new();
 /// Сколько байт разрешено файлу журнала, прежде чем он начнёт заново.
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -140,16 +140,49 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn file_sink() -> &'static Mutex<Option<File>> {
+/// Файл журнала: пишет строки и сам следит за размером.
+pub struct FileSink {
+    file: File,
+}
+
+impl FileSink {
+    /// Открыть файл для дописывания. Если он больше [`MAX_FILE_BYTES`], старый уезжает в `<путь>.old`.
+    pub fn open(path: &str) -> Result<FileSink, String> {
+        let p = Path::new(path);
+        if let Some(dir) = p.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("каталог журнала: {e}"))?;
+            }
+        }
+        let big = std::fs::metadata(p).map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(false);
+        if big {
+            let old = format!("{path}.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(p, &old);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .map_err(|e| format!("файл журнала: {e}"))?;
+        Ok(FileSink { file })
+    }
+
+    pub fn write_line(&mut self, line: &str) {
+        let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.write_all(b"\n");
+        let _ = self.file.flush();
+    }
+}
+
+fn file_sink() -> &'static Mutex<Option<FileSink>> {
     FILE.get_or_init(|| Mutex::new(None))
 }
 
 fn write_to_file(line: &str) {
     let mut guard = file_sink().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(f) = guard.as_mut() {
-        let _ = f.write_all(line.as_bytes());
-        let _ = f.write_all(b"\n");
-        let _ = f.flush();
+        f.write_line(line);
     }
 }
 
@@ -161,24 +194,7 @@ pub fn set_file(path: &str) -> Result<(), String> {
         *guard = None;
         return Ok(());
     }
-    let p = Path::new(path);
-    if let Some(dir) = p.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("каталог журнала: {e}"))?;
-        }
-    }
-    let big = std::fs::metadata(p).map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(false);
-    if big {
-        let old = format!("{path}.old");
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::rename(p, &old);
-    }
-    let f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(p)
-        .map_err(|e| format!("файл журнала: {e}"))?;
-    *guard = Some(f);
+    *guard = Some(FileSink::open(path)?);
     Ok(())
 }
 
@@ -365,17 +381,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("app.log");
         let p = path.to_string_lossy().to_string();
-        set_file(&p).unwrap();
-        info("file-test", "строка в файле");
-        disable_file();
+        let mut sink = FileSink::open(&p).unwrap();
+        sink.write_line("[INFO] file-test: строка в файле");
+        drop(sink);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[INFO] file-test: строка в файле"), "{text}");
-        // большой файл при новой записи уезжает в .old
+        // большой файл при новом открытии уезжает в .old
         let big = "x".repeat(MAX_FILE_BYTES as usize + 10);
         std::fs::write(&path, &big).unwrap();
-        set_file(&p).unwrap();
-        warn("file-test", "после ротации");
-        disable_file();
+        let mut sink = FileSink::open(&p).unwrap();
+        sink.write_line("[WARN] file-test: после ротации");
+        drop(sink);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("после ротации"), "{text}");
         assert!(std::fs::read_to_string(format!("{p}.old")).unwrap().len() > 1000);
