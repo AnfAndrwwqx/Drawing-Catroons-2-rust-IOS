@@ -172,7 +172,7 @@ pub fn render_json(s: &mut Session, mode: i32, index: usize) -> String {
 // ----- бинарный кадр -----
 
 /// Метка формата бинарного кадра («CDC2»).
-pub const BIN_MAGIC: u32 = 0x3243_4443;
+pub const BIN_MAGIC: u32 = 0x3343_4443;
 
 fn put_u32(b: &mut Vec<u8>, v: u32) {
     b.extend_from_slice(&v.to_le_bytes());
@@ -193,6 +193,7 @@ fn put_m(b: &mut Vec<u8>, m: &[f32; 6]) {
 ///
 /// ```text
 /// u32 магия, f32 ширина, f32 высота, f32[6] камера, f32[6] матрица фона, u32 цвет фона ARGB,
+/// u32 id картинки фона (0xFFFFFFFF — фона-картинки нет),
 /// u32 число групп, для каждой группы: u32 id юнита, f32 прозрачность, u32 число картинок,
 ///   для каждой картинки: u32 id картинки, f32[6] матрица;
 /// u32 число точек, для каждой: u32 id юнита, i32 id точки, f32 x, f32 y, i32 родитель (-1 нет), u32 база (0/1)
@@ -206,6 +207,7 @@ pub fn encode_frame(r: &FrameRender) -> Vec<u8> {
     put_m(&mut b, &r.camera);
     put_m(&mut b, &r.bg_matrix);
     put_u32(&mut b, r.bg_argb);
+    put_u32(&mut b, r.bg_image_id);
     put_u32(&mut b, r.groups.len() as u32);
     for g in &r.groups {
         put_u32(&mut b, g.unit);
@@ -303,11 +305,12 @@ mod tests {
         let b = render_bin(&mut s, 0, 0).unwrap();
         assert_eq!(u32_at(&b, 0), BIN_MAGIC);
         assert_eq!(f32::from_le_bytes([b[4], b[5], b[6], b[7]]), 480.0);
-        // магия, w, h, камера(6), фон(6), цвет = 4*(3+6+6+1) = 64 байта; дальше число групп
+        // магия, w, h, камера(6), фон(6), цвет = 4*(3+6+6+1) = 64 байта; дальше id фона и число групп
         assert_eq!(u32_at(&b, 60), 0xFFFF_FFFF, "белый фон");
-        assert_eq!(u32_at(&b, 64), 0, "групп нет");
-        assert_eq!(u32_at(&b, 68), 0, "точек нет");
-        assert_eq!(b.len(), 72);
+        assert_eq!(u32_at(&b, 64), u32::MAX, "фона-картинки нет");
+        assert_eq!(u32_at(&b, 68), 0, "групп нет");
+        assert_eq!(u32_at(&b, 72), 0, "точек нет");
+        assert_eq!(b.len(), 76);
         assert!(render_bin(&mut s, 1, 99).is_err());
     }
 

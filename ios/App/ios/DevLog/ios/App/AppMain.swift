@@ -36,6 +36,8 @@ struct CartoonStudioApp: App {
 
     init() {
         dc_init()
+        // Файл журнала, перехват аварий, сведения об устройстве и памяти.
+        Diagnostics.start()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         devLog(1, "app", "Приложение запущено, версия \(version)")
     }

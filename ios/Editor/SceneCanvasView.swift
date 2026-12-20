@@ -46,6 +46,8 @@ private final class OverlayView: UIView {
     var viewMatrix = CGAffineTransform.identity
     var selectedUnit: String?
     var showHandles = true
+    /// Рамка камеры (пунктир) видна только в правке позы.
+    var showCameraRect = true
     var nameOf: ((UInt32) -> String?)?
 
     override init(frame: CGRect) {
@@ -73,10 +75,8 @@ private final class OverlayView: UIView {
         ctx.setStrokeColor(UIColor(red: 0.16, green: 0.77, blue: 0.9, alpha: 1).cgColor)
         ctx.setLineWidth(2 / scale)
         ctx.stroke(sceneRect)
-        if showHandles {
-            drawCameraRect(ctx, f)
-            drawHandles(ctx, f)
-        }
+        if showCameraRect { drawCameraRect(ctx, f) }
+        if showHandles { drawHandles(ctx, f) }
         ctx.restoreGState()
     }
 
@@ -143,14 +143,22 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
     var mode: EditMode = .pose {
-        didSet { reload() }
+        didSet {
+            fitted = false
+            reload()
+            fitScene()
+            refreshOverlay()
+        }
     }
     private(set) var selectedUnit: String?
     private(set) var isPlaying = false
 
     private let worldLayer = CALayer()
+    /// Кадр камеры: прямоугольник сцены, за который ничего не видно.
+    private let cameraClip = CALayer()
+    /// То, что видит камера: сюда входит и фон, и юниты.
+    private let cameraContent = CALayer()
     private let bgLayer = CALayer()
-    private let clipLayer = CALayer()
     private let contentLayer = CALayer()
     private let overlay = OverlayView()
     private var groupLayers: [GroupLayer] = []
@@ -159,6 +167,8 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
 
     private var viewMatrix = CGAffineTransform.identity
     private var fitted = false
+    private var bgImageId: UInt32 = .max
+    private var bgMaxPixel = -1
 
     private var drag: (unit: String, id: Int, offset: CGPoint)?
     private var lastPan = CGPoint.zero
@@ -180,14 +190,17 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         isMultipleTouchEnabled = true
         clipsToBounds = true
 
-        for l in [worldLayer, bgLayer, clipLayer, contentLayer] {
+        for l in [worldLayer, cameraClip, cameraContent, bgLayer, contentLayer] {
             l.anchorPoint = .zero
             l.position = .zero
         }
         layer.addSublayer(worldLayer)
-        worldLayer.addSublayer(bgLayer)
-        worldLayer.addSublayer(clipLayer)
-        clipLayer.addSublayer(contentLayer)
+        worldLayer.addSublayer(cameraClip)
+        cameraClip.addSublayer(cameraContent)
+        cameraContent.addSublayer(bgLayer)
+        cameraContent.addSublayer(contentLayer)
+        // За краем кадра ничего не рисуем — иначе «камера» выглядит как обрезанная сцена.
+        cameraClip.masksToBounds = true
 
         overlay.translatesAutoresizingMaskIntoConstraints = false
         addSubview(overlay)
@@ -254,7 +267,8 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
     /// Вписывает сцену в экран.
     func fitScene() {
         guard bounds.width > 10, bounds.height > 10, let f = lastFrame else { return }
-        let margin: CGFloat = 16
+        // В правке позы оставляем поля, в камере и на воспроизведении кадр занимает весь холст.
+        let margin: CGFloat = isPreviewing ? 2 : 16
         let s = min((bounds.width - margin * 2) / f.width, (bounds.height - margin * 2) / f.height)
         let tx = (bounds.width - f.width * s) / 2
         let ty = (bounds.height - f.height * s) / 2
@@ -263,6 +277,9 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         applyViewTransform()
         reapply()
     }
+
+    /// Показываем то, что видит камера: воспроизведение или режим правки камеры.
+    private var isPreviewing: Bool { isPlaying || mode == .camera }
 
     private var viewScale: CGFloat {
         let s = sqrt(viewMatrix.a * viewMatrix.a + viewMatrix.b * viewMatrix.b)
@@ -285,6 +302,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
     private func refreshOverlay() {
         overlay.frameData = lastFrame
         overlay.showHandles = !isPlaying && mode == .pose
+        overlay.showCameraRect = !isPlaying && mode == .pose
         overlay.selectedUnit = selectedUnit
         overlay.viewMatrix = viewMatrix
         overlay.setNeedsDisplay()
@@ -316,6 +334,10 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// Раскладывает кадр по слоям: меняются только матрицы и картинки, без перерисовки.
+    ///
+    /// Камера теперь применяется ко всему кадру сразу (фон + юниты), а не только к юнитам:
+    /// раньше фон стоял на месте, и при движении камеры казалось, что «камера работает только
+    /// в зоне начального кадра». Край кадра режется по прямоугольнику сцены.
     private func apply(_ f: BinFrame) {
         lastFrame = f
         guard let store = store else { return }
@@ -323,17 +345,34 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         CATransaction.setDisableActions(true)
 
         let size = CGSize(width: f.width, height: f.height)
-        let through = isPlaying || mode == .camera
-        bgLayer.bounds = CGRect(origin: .zero, size: size)
-        bgLayer.backgroundColor = SceneCanvasView.cgColor(f.bgARGB)
-        clipLayer.bounds = CGRect(origin: .zero, size: size)
-        clipLayer.masksToBounds = through
+        let through = isPreviewing
+        cameraClip.bounds = CGRect(origin: .zero, size: size)
+        cameraContent.bounds = CGRect(origin: .zero, size: size)
+        cameraContent.setAffineTransform(through ? f.camera : .identity)
         contentLayer.bounds = CGRect(origin: .zero, size: size)
-        contentLayer.setAffineTransform(through ? f.camera : .identity)
 
         let screenScale = traitCollection.displayScale
         let camScale = through ? CGFloat(hypot(f.camera.a, f.camera.b)) : 1
         let baseScale = viewScale * camScale * screenScale
+
+        // Фон: картинка (если у кадра фон-файл) или цвет. Фон двигается своей матрицей.
+        bgLayer.setAffineTransform(f.bgMatrix)
+        store.beginFrame()
+        if f.bgImageId != .max, let e = store.get(f.bgImageId, scale: baseScale) {
+            if bgImageId != f.bgImageId || bgMaxPixel != e.maxPixel {
+                bgLayer.contents = e.image
+                bgLayer.bounds = CGRect(origin: .zero, size: e.natural)
+                bgImageId = f.bgImageId
+                bgMaxPixel = e.maxPixel
+            }
+            bgLayer.backgroundColor = nil
+        } else {
+            bgLayer.contents = nil
+            bgLayer.bounds = CGRect(origin: .zero, size: size)
+            bgLayer.backgroundColor = SceneCanvasView.cgColor(f.bgARGB)
+            bgImageId = .max
+            bgMaxPixel = -1
+        }
 
         for (gi, g) in f.groups.enumerated() {
             let gl = groupLayer(at: gi)
@@ -363,6 +402,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         if groupLayers.count > f.groups.count {
             for k in f.groups.count..<groupLayers.count { groupLayers[k].layer.isHidden = true }
         }
+        store.endFrame()
         CATransaction.commit()
     }
 
@@ -557,6 +597,8 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         playLength = len
         lastIndex = -1
         isPlaying = true
+        fitted = false
+        fitScene()
         refreshOverlay()
         playStart = CACurrentMediaTime()
         let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
@@ -570,7 +612,9 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         link?.invalidate()
         link = nil
         isPlaying = false
+        fitted = false
         reload()
+        fitScene()
         delegate?.canvasPlaybackStopped()
     }
 

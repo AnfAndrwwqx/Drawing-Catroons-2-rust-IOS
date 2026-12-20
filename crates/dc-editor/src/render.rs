@@ -48,9 +48,11 @@ pub struct FrameRender {
     /// Матрица камеры: сцена → итоговое видео.
     pub camera: [f32; 6],
     pub bg_color: Option<String>,
-    /// Цвет фона 0xAARRGGBB (для картинки-фона пока серый).
+    /// Цвет фона 0xAARRGGBB (для картинки-фона — подложка, пока картинка грузится).
     pub bg_argb: u32,
     pub bg_image: Option<String>,
+    /// Идентификатор картинки фона в `Interners::images` (u32::MAX — фон цветом).
+    pub bg_image_id: u32,
     pub bg_matrix: [f32; 6],
     pub groups: Vec<RenderGroup>,
     pub handles: Vec<Handle>,
@@ -170,6 +172,7 @@ pub fn render_frame(
         camera: picture_move_matrix(&pf.camera).to_array(),
         bg_matrix: picture_move_matrix(&pf.background).to_array(),
         bg_argb: 0xFFFF_FFFF,
+        bg_image_id: u32::MAX,
         ..Default::default()
     };
     match pf.bg_name.as_deref() {
@@ -180,6 +183,8 @@ pub fn render_frame(
         Some(name) if !name.is_empty() => {
             out.bg_argb = 0xFFDD_DDDD;
             out.bg_image = Some(name.to_string());
+            // Фон лежит в корне сцены: ключ `@scene` понимает `Session::image`.
+            out.bg_image_id = names.images.intern(&format!("@scene|{name}"));
         }
         _ => out.bg_color = Some("#ffffff".into()),
     }

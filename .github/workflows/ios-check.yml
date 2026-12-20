@@ -1,0 +1,71 @@
+name: Проверка iOS
+
+# Собирает приложение под iPhone без подписи на каждый PR и по кнопке.
+# Нужен, чтобы ошибки Swift (а не только Rust) ловились до мержа в main.
+# Релиз не создаёт: .ipa просто лежит в артефактах прогона.
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches-ignore: [main]
+    paths:
+      - "ios/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - ".github/workflows/ios-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Кэш сборки Rust
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ios-rust-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: ios-rust-
+
+      - name: Собрать ядро Rust для iPhone
+        run: cargo build -p dc-ffi --release --target aarch64-apple-ios
+
+      - name: Установить xcodegen
+        run: brew install xcodegen
+
+      - name: Создать проект Xcode
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Собрать приложение без подписи
+        working-directory: ios
+        run: |
+          xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
+            -sdk iphoneos -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build clean build
+
+      - name: Завернуть в .ipa
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CartoonStudio.app Payload/
+          zip -qr CartoonStudio-check.ipa Payload
+
+      - name: Отдать .ipa как артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: CartoonStudio-ipa
+          path: ios/CartoonStudio-check.ipa
+          if-no-files-found: error
