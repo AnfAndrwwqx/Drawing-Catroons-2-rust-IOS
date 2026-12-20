@@ -16,7 +16,7 @@ on:
       - ".github/workflows/ios-check.yml"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -56,6 +56,19 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             -derivedDataPath build clean build 2>&1 | tee xcode.log
 
+      # Для отладки размеров: аннотации видно через API даже там, где логи недоступны.
+      - name: Размеры сборки
+        working-directory: ios
+        run: |
+          APP=build/Build/Products/Release-iphoneos/CartoonStudio.app
+          BIN="$APP/CartoonStudio"
+          SIZE_APP=$(du -sk "$APP" | cut -f1)
+          SIZE_BIN=$(stat -f%z "$BIN" 2>/dev/null || echo 0)
+          SIZE_RUST=$(stat -f%z ../target/aarch64-apple-ios/release/libdc_ffi.a 2>/dev/null || echo 0)
+          FILES=$(find "$APP" -type f | wc -l | tr -d ' ')
+          ARCH=$(lipo -info "$BIN" 2>/dev/null || echo "нет бинарника")
+          echo "::warning::app=$SIZE_APP КБ, бинарник=$SIZE_BIN байт, rust=$SIZE_RUST байт, файлов=$FILES, $ARCH"
+
       - name: Завернуть в .ipa
         working-directory: ios
         run: |
@@ -71,9 +84,27 @@ jobs:
             | grep -E "error(\[|:)|^error|BUILD FAILED|The following build commands failed" \
             | head -25 | while IFS= read -r line; do echo "::error::$line"; done
 
+      - name: Замер .ipa
+        working-directory: ios
+        run: echo "::warning::ipa=$(stat -f%z CartoonStudio-check.ipa) байт"
+
       - name: Отдать .ipa как артефакт
         uses: actions/upload-artifact@v4
         with:
           name: CartoonStudio-ipa
           path: ios/CartoonStudio-check.ipa
           if-no-files-found: error
+
+      # Каждая сборка с ветки тоже попадает в Releases — оттуда .ipa качается без входа в GitHub.
+      - name: Опубликовать .ipa в Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: check-${{ github.run_number }}
+          name: Сборка с ветки ${{ github.ref_name }} (#${{ github.run_number }})
+          prerelease: true
+          files: ios/CartoonStudio-check.ipa
+          body: |
+            Сборка без подписи с ветки `${{ github.ref_name }}`, коммит `${{ github.sha }}`.
+
+            Установка: подписать своим Apple ID (Sideloadly / AltStore) — см. `docs/dev.md`.
+          fail_on_unmatched_files: true
