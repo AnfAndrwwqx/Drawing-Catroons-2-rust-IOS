@@ -84,11 +84,11 @@ fn real_scenes_render_with_all_images_found() {
                 for it in &g.items {
                     items += 1;
                     if !it.m.iter().all(|v| v.is_finite()) {
-                        failed.push(format!("{label} кадр {i}: матрица не число у {}", it.image));
+                        failed.push(format!("{label} кадр {i}: матрица не число у картинки {}", it.image));
                         continue;
                     }
-                    let Some(png) = s.image(&it.image) else {
-                        failed.push(format!("{label} кадр {i}: нет картинки {}", it.image));
+                    let Some(png) = s.image_by_id(it.image) else {
+                        failed.push(format!("{label} кадр {i}: нет картинки id {}", it.image));
                         continue;
                     };
                     if let Some((w, h)) = png_size(&png) {
@@ -155,7 +155,7 @@ fn add_unit_from_a_pack_to_a_new_scene_and_save_roundtrip() {
     assert!(n_items >= 8, "у рыцаря должно быть много частей, а их {n_items}");
     // добавление второй копии получает суффикс
     assert_eq!(s.add_unit(&pack, &sname).unwrap(), "vk.gr2:knight#1");
-    // правка позы, второй кадр, камера, сохранение, повторное открытие
+    // правка позы, второй кадр (копия первого), камера, сохранение, повторное открытие
     s.add_frame();
     s.begin_edit();
     let hand = s.state_json()["units"][0]["name"].as_str().unwrap().to_string();
@@ -171,4 +171,41 @@ fn add_unit_from_a_pack_to_a_new_scene_and_save_roundtrip() {
     let r1 = alone.render_edit().unwrap();
     assert!(r1.missing_items.is_empty(), "{:?}", r1.missing_items);
     assert!(again.playback_len().unwrap() > 20);
+}
+
+#[test]
+fn playback_frames_render_fast_enough_for_60_fps() {
+    let Some(dir) = assets_dir() else {
+        println!("DC_ASSETS_DIR не задана, проверка скорости пропущена");
+        return;
+    };
+    let mut scenes = Vec::new();
+    walk(&dir, "ats", &mut scenes);
+    let mut worst_avg = 0.0f64;
+    for p in &scenes {
+        let label = p.file_name().unwrap().to_string_lossy().to_string();
+        let mut s = Session::open(&std::fs::read(p).unwrap(), &label).unwrap();
+        load_packs(&mut s, &dir);
+        let n = s.playback_len().unwrap();
+        // прогрев: подгрузка моделей
+        for i in (0..n).step_by((n / 20).max(1)) {
+            dc_editor::api::render_bin(&mut s, 1, i).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let frames = n.min(600);
+        let mut bytes = 0usize;
+        for i in 0..frames {
+            bytes += dc_editor::api::render_bin(&mut s, 1, i).unwrap().len();
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        let g0 = s.render_playback(n / 2).unwrap();
+        println!(
+            "{label}: кадров {frames}, в среднем {avg_ms:.3} мс на кадр, {} байт на кадр, групп в середине {}, картинок {}",
+            bytes / frames,
+            g0.groups.len(),
+            g0.groups.iter().map(|g| g.items.len()).sum::<usize>()
+        );
+        worst_avg = worst_avg.max(avg_ms);
+    }
+    assert!(worst_avg < 5.0, "кадр считается слишком долго: {worst_avg:.2} мс");
 }

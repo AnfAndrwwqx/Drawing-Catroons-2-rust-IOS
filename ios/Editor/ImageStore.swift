@@ -1,0 +1,131 @@
+import UIKit
+import ImageIO
+
+/// Картинки костей: декодируются в фоне и сразу уменьшаются до нужного размера (большие PNG
+/// по несколько тысяч пикселей не нужны, если юнит на экране маленький). Это главное, что
+/// спасает плавность: GPU получает небольшие готовые текстуры, а не сырые PNG.
+/// Все методы вызываются с главного потока; в фоне работает только декодирование.
+final class ImageStore {
+    struct Entry {
+        let image: CGImage
+        /// Размер оригинала в пикселях (слой растягивается до него).
+        let natural: CGSize
+        /// До какой стороны уменьшена текстура (0 — не уменьшалась).
+        let maxPixel: Int
+    }
+
+    private weak var editor: Editor?
+    private var entries: [UInt32: Entry] = [:]
+    private var pending: [UInt32: Int] = [:]
+    private var failed = Set<UInt32>()
+    private var notifyScheduled = false
+    private let queue = DispatchQueue(label: "cartoon.imagedecode", qos: .userInitiated, attributes: .concurrent)
+    /// Появились новые картинки: кадр нужно перерисовать.
+    var onUpdate: (() -> Void)?
+
+    init(editor: Editor) {
+        self.editor = editor
+    }
+
+    func reset() {
+        entries.removeAll()
+        pending.removeAll()
+        failed.removeAll()
+    }
+
+    /// Ближайший размер текстуры из ряда 64…2048.
+    static func bucket(_ px: Int) -> Int {
+        var b = 64
+        while b < px && b < 2048 { b *= 2 }
+        return b
+    }
+
+    static func pngSize(_ data: Data) -> CGSize? {
+        guard data.count >= 24, data[0] == 0x89, data[1] == 0x50 else { return nil }
+        func be(_ o: Int) -> Int {
+            (Int(data[o]) << 24) | (Int(data[o + 1]) << 16) | (Int(data[o + 2]) << 8) | Int(data[o + 3])
+        }
+        return CGSize(width: be(16), height: be(20))
+    }
+
+    /// Готовая картинка (может быть меньшего разрешения, чем нужно) или nil, пока она грузится.
+    /// `scale` — сколько пикселей экрана приходится на пиксель оригинала.
+    func get(_ id: UInt32, scale: CGFloat) -> Entry? {
+        if let e = entries[id] {
+            let maxDim = max(e.natural.width, e.natural.height)
+            let want = ImageStore.bucket(Int(maxDim * min(max(scale, 0.01), 4)))
+            if e.maxPixel != 0, e.maxPixel < want, CGFloat(e.maxPixel) < maxDim {
+                request(id, wantPixels: want, scale: scale)
+            }
+            return e
+        }
+        if pending[id] == nil && !failed.contains(id) {
+            request(id, wantPixels: nil, scale: scale)
+        }
+        return nil
+    }
+
+    private func request(_ id: UInt32, wantPixels: Int?, scale: CGFloat) {
+        if let p = pending[id], let w = wantPixels, p >= w { return }
+        guard let data = editor?.imageData(id: id) else {
+            failed.insert(id)
+            return
+        }
+        var px = wantPixels ?? 0
+        if wantPixels == nil {
+            if let size = ImageStore.pngSize(data) {
+                px = ImageStore.bucket(Int(max(size.width, size.height) * min(max(scale, 0.01), 4)))
+            } else {
+                px = 1024
+            }
+        }
+        pending[id] = px
+        let target = px
+        queue.async { [weak self] in
+            let decoded = ImageStore.decode(data, maxPixel: target)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if self.pending[id] == target { self.pending[id] = nil }
+                guard let d = decoded else {
+                    self.failed.insert(id)
+                    return
+                }
+                if let old = self.entries[id], old.maxPixel != 0, old.maxPixel >= target { return }
+                self.entries[id] = Entry(image: d.image, natural: d.natural, maxPixel: d.reduced ? target : 0)
+                self.scheduleNotify()
+            }
+        }
+    }
+
+    private func scheduleNotify() {
+        if notifyScheduled { return }
+        notifyScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.notifyScheduled = false
+            self.onUpdate?()
+        }
+    }
+
+    private static func decode(_ data: Data, maxPixel: Int) -> (image: CGImage, natural: CGSize, reduced: Bool)? {
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let natural = CGSize(width: w, height: h)
+        if max(w, h) <= maxPixel {
+            let opts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            guard let img = CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary) else { return nil }
+            return (img, natural, false)
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return (img, natural, true)
+    }
+}

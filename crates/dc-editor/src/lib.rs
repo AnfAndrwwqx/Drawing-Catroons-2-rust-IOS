@@ -3,6 +3,7 @@
 
 pub mod affine;
 pub mod api;
+pub mod intern;
 pub mod kinematics;
 pub mod library;
 pub mod render;

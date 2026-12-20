@@ -4,25 +4,28 @@
 //! масштаб юнита → сдвиг на начало кости плюс смещение картинки → поворот вокруг начала кости на
 //! угол кости → растяжение вдоль кости (если конец растяжимый). Слои: юниты по `arrange`,
 //! кости внутри юнита по весу картинки.
+//!
+//! Строки (имена картинок и юнитов) заменены числовыми идентификаторами из `Interners`.
 
 use crate::affine::Affine;
+use crate::intern::Interners;
 use crate::library::Library;
 use dc_engine::camera::PictureMove;
-use dc_engine::state::UnitState;
 use dc_engine::timeline::{PlayFrame, PlayUnit};
 use std::collections::BTreeMap;
 
-/// Одна картинка на экране. `image` — идентификатор для `Session::image`.
+/// Одна картинка на экране. `image` — идентификатор в `Interners::images` (`ключ|файл`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderItem {
-    pub image: String,
+    pub image: u32,
     pub m: [f32; 6],
 }
 
 /// Все картинки одного юнита (рисуются вместе, с общей прозрачностью).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderGroup {
-    pub unit: String,
+    /// Идентификатор имени юнита в `Interners::units`.
+    pub unit: u32,
     pub alpha: f32,
     pub items: Vec<RenderItem>,
 }
@@ -30,7 +33,7 @@ pub struct RenderGroup {
 /// Точка скелета (для рамок и перетаскивания в редакторе), в координатах сцены.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Handle {
-    pub unit: String,
+    pub unit: u32,
     pub id: i64,
     pub x: f32,
     pub y: f32,
@@ -45,6 +48,8 @@ pub struct FrameRender {
     /// Матрица камеры: сцена → итоговое видео.
     pub camera: [f32; 6],
     pub bg_color: Option<String>,
+    /// Цвет фона 0xAARRGGBB (для картинки-фона пока серый).
+    pub bg_argb: u32,
     pub bg_image: Option<String>,
     pub bg_matrix: [f32; 6],
     pub groups: Vec<RenderGroup>,
@@ -62,38 +67,57 @@ fn bone_angle_deg(sx: f32, sy: f32, ex: f32, ey: f32) -> f32 {
     (((ey - sy) as f64).atan2((ex - sx) as f64)).to_degrees() as f32
 }
 
-fn render_unit(u: &PlayUnit, lib: &mut Library, scene_files: &BTreeMap<String, Vec<u8>>, out: &mut FrameRender) {
+/// `#rrggbb` или `#aarrggbb` → 0xAARRGGBB.
+pub fn parse_color(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix('#')?;
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        6 => Some(0xFF00_0000 | v),
+        8 => Some(v),
+        _ => None,
+    }
+}
+
+fn render_unit(
+    u: &PlayUnit,
+    lib: &mut Library,
+    scene_files: &BTreeMap<String, Vec<u8>>,
+    names: &mut Interners,
+    with_handles: bool,
+    out: &mut FrameRender,
+) {
     let Some(item) = lib.item_for(&u.name, scene_files) else {
         if !out.missing_items.contains(&u.name) {
             out.missing_items.push(u.name.clone());
         }
         return;
     };
-    let st: &UnitState = &u.state;
+    let unit_id = names.units.intern(&u.name);
+    let st = &u.state;
     let s = st.scale;
     // Кости и их вес (как UnlinkedLayerComparator: нет картинки → вес -1).
-    let mut edges: Vec<(i64, usize, usize)> = Vec::new();
+    let mut edges: Vec<(i64, usize, usize, Option<usize>)> = Vec::with_capacity(st.points.len());
     for (ci, p) in st.points.iter().enumerate() {
         if p.is_base {
             continue;
         }
         let Some(pi) = p.parent.and_then(|id| st.index_of(id)) else { continue };
-        let w = item
-            .drawable(st.points[pi].id, p.id, st.flipped, st.assets_state)
-            .map_or(-1, |a| a.weight);
-        edges.push((w, pi, ci));
+        let asset = item.drawable_idx(st.points[pi].id, p.id, st.flipped, st.assets_state);
+        let w = asset.map_or(-1, |a| item.assets[a].weight);
+        edges.push((w, pi, ci, asset));
     }
     edges.sort_by_key(|e| e.0);
 
-    let mut group = RenderGroup { unit: u.name.clone(), alpha: st.alpha, items: Vec::new() };
-    for (_, pi, ci) in edges {
-        let start = &st.points[pi];
-        let end = &st.points[ci];
-        let Some(asset) = item.drawable(start.id, end.id, st.flipped, st.assets_state) else { continue };
-        let Some(_png) = item.image(&asset.bm) else {
+    let mut group = RenderGroup { unit: unit_id, alpha: st.alpha, items: Vec::with_capacity(edges.len()) };
+    for (_, pi, ci, asset_idx) in edges {
+        let Some(ai) = asset_idx else { continue };
+        let asset = &item.assets[ai];
+        if !item.ati.files.contains_key(&asset.bm) {
             out.missing_images += 1;
             continue;
-        };
+        }
+        let start = &st.points[pi];
+        let end = &st.points[ci];
         let ox = asset.x_offset * s;
         let oy = asset.y_offset * s;
         let angle = bone_angle_deg(start.x, start.y, end.x, end.y);
@@ -117,41 +141,44 @@ fn render_unit(u: &PlayUnit, lib: &mut Library, scene_files: &BTreeMap<String, V
                 }
             }
         }
-        group.items.push(RenderItem { image: format!("{}|{}", item.key, asset.bm), m: m.to_array() });
+        group.items.push(RenderItem { image: item.image_id(ai, &mut names.images), m: m.to_array() });
     }
     if !group.items.is_empty() {
         out.groups.push(group);
     }
-    for p in &st.points {
-        out.handles.push(crate::render::Handle {
-            unit: u.name.clone(),
-            id: p.id,
-            x: p.x,
-            y: p.y,
-            parent: p.parent,
-            base: p.is_base,
-        });
+    if with_handles {
+        for p in &st.points {
+            out.handles.push(Handle { unit: unit_id, id: p.id, x: p.x, y: p.y, parent: p.parent, base: p.is_base });
+        }
     }
 }
 
 /// Строит картинку кадра. Юниты рисуются по возрастанию `arrange` (устойчивая сортировка).
+/// `with_handles` — добавить точки скелета (нужно только в редакторе).
 pub fn render_frame(
     pf: &PlayFrame,
     width: f32,
     height: f32,
     lib: &mut Library,
     scene_files: &BTreeMap<String, Vec<u8>>,
+    names: &mut Interners,
+    with_handles: bool,
 ) -> FrameRender {
     let mut out = FrameRender {
         width,
         height,
         camera: picture_move_matrix(&pf.camera).to_array(),
         bg_matrix: picture_move_matrix(&pf.background).to_array(),
+        bg_argb: 0xFFFF_FFFF,
         ..Default::default()
     };
     match pf.bg_name.as_deref() {
-        Some(c) if c.starts_with('#') => out.bg_color = Some(c.to_string()),
+        Some(c) if c.starts_with('#') => {
+            out.bg_argb = parse_color(c).unwrap_or(0xFFFF_FFFF);
+            out.bg_color = Some(c.to_string());
+        }
         Some(name) if !name.is_empty() => {
+            out.bg_argb = 0xFFDD_DDDD;
             out.bg_image = Some(name.to_string());
         }
         _ => out.bg_color = Some("#ffffff".into()),
@@ -159,7 +186,7 @@ pub fn render_frame(
     let mut units: Vec<&PlayUnit> = pf.units.iter().collect();
     units.sort_by_key(|u| u.state.arrange);
     for u in units {
-        render_unit(u, lib, scene_files, &mut out);
+        render_unit(u, lib, scene_files, names, with_handles, &mut out);
     }
     out
 }
@@ -181,5 +208,14 @@ mod tests {
         assert!((bone_angle_deg(0.0, 0.0, 10.0, 0.0)).abs() < 1e-4);
         assert!((bone_angle_deg(0.0, 0.0, 0.0, 10.0) - 90.0).abs() < 1e-4);
         assert!((bone_angle_deg(0.0, 0.0, -10.0, 0.0).abs() - 180.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn colors_are_parsed_as_argb() {
+        assert_eq!(parse_color("#ffffff"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_color("#102030"), Some(0xFF10_2030));
+        assert_eq!(parse_color("#80102030"), Some(0x8010_2030));
+        assert_eq!(parse_color("ffffff"), None);
+        assert_eq!(parse_color("#12"), None);
     }
 }

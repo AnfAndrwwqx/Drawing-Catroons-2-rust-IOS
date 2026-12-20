@@ -5,6 +5,8 @@
 
 use dc_formats::ati::{read_ati, Ati};
 use dc_formats::atp::{read_atp, Atp};
+use crate::intern::Interner;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -33,11 +35,13 @@ pub struct Item {
     pub rest: HashMap<i64, f32>,
     /// Точки, у которых кость растягивается (`stretchable="true"`).
     pub stretchable: HashSet<i64>,
+    /// Кэш идентификаторов картинок (индекс в `assets` → id в `Interner`), чтобы не собирать строки на каждом кадре.
+    image_ids: RefCell<Vec<u32>>,
 }
 
 impl Item {
     pub fn from_ati(key: &str, ati: Ati) -> Item {
-        let assets = ati
+        let assets: Vec<Asset> = ati
             .edge_assets
             .iter()
             .filter_map(|e| {
@@ -64,30 +68,61 @@ impl Item {
                 rest.insert(p.id, (p.x - par.x).hypot(p.y - par.y) as f32);
             }
         }
-        Item { key: key.to_string(), ati, assets, rest, stretchable }
+        let image_ids = RefCell::new(vec![u32::MAX; assets.len()]);
+        Item { key: key.to_string(), ati, assets, rest, stretchable, image_ids }
     }
 
     /// Порт `UnitAssets.getDrawable`: ищет картинку для кости; у отзеркаленного юнита сначала
     /// «родные» отзеркаленные, затем обычные (тогда картинку нужно отразить при рисовании).
-    pub fn drawable(&self, start: i64, end: i64, flipped: bool, state: i64) -> Option<&Asset> {
-        let by_key = |native: bool| -> Vec<&Asset> {
-            self.assets
-                .iter()
-                .filter(|a| {
-                    ((a.start == start && a.end == end) || (a.start == end && a.end == start))
-                        && a.native_flipped == native
-                })
-                .collect()
+    /// Возвращает индекс в `assets`.
+    pub fn drawable_idx(&self, start: i64, end: i64, flipped: bool, state: i64) -> Option<usize> {
+        // Один проход без выделения памяти: (есть ли такая кость, индекс с нужным состоянием, индекс состояния 0).
+        let scan = |native: bool| -> (bool, Option<usize>, Option<usize>) {
+            let (mut any, mut exact, mut zero) = (false, None, None);
+            for (i, a) in self.assets.iter().enumerate() {
+                if a.native_flipped != native {
+                    continue;
+                }
+                if !((a.start == start && a.end == end) || (a.start == end && a.end == start)) {
+                    continue;
+                }
+                any = true;
+                if a.state == state && exact.is_none() {
+                    exact = Some(i);
+                }
+                if a.state == 0 && zero.is_none() {
+                    zero = Some(i);
+                }
+            }
+            (any, exact, zero)
         };
-        let mut states = by_key(flipped);
-        if states.is_empty() {
-            states = by_key(false);
+        let (mut any, mut exact, mut zero) = scan(flipped);
+        if !any && flipped {
+            (any, exact, zero) = scan(false);
         }
-        states
-            .iter()
-            .find(|a| a.state == state)
-            .or_else(|| states.iter().find(|a| a.state == 0))
-            .copied()
+        let _ = any;
+        exact.or(zero)
+    }
+
+    pub fn drawable(&self, start: i64, end: i64, flipped: bool, state: i64) -> Option<&Asset> {
+        self.drawable_idx(start, end, flipped, state).map(|i| &self.assets[i])
+    }
+
+    /// Идентификатор картинки `ключ|файл` для асета с индексом `idx`.
+    pub fn image_id(&self, idx: usize, names: &mut Interner) -> u32 {
+        let mut ids = self.image_ids.borrow_mut();
+        if ids[idx] == u32::MAX {
+            ids[idx] = names.intern(&format!("{}|{}", self.key, self.assets[idx].bm));
+        }
+        ids[idx]
+    }
+
+    /// Сколько разных «кадров предмета» (состояний картинок) у модели.
+    pub fn states(&self) -> Vec<i64> {
+        let mut v: Vec<i64> = self.assets.iter().map(|a| a.state).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     pub fn image(&self, bm: &str) -> Option<&[u8]> {
@@ -149,6 +184,10 @@ impl Library {
                 items: p.items.iter().map(|i| (i.sname.clone(), i.fullname.clone(), i.set.clone())).collect(),
             })
             .collect()
+    }
+
+    pub fn pack_info(&self, name: &str) -> Option<PackInfo> {
+        self.packs().into_iter().find(|p| p.name == name)
     }
 
     /// Сбросить кэш (при смене сцены: у каждой сцены свои вложенные модели).
@@ -223,6 +262,7 @@ mod tests {
                 order: vec![],
                 files: Default::default(),
             },
+            image_ids: RefCell::new(vec![u32::MAX; assets.len()]),
             assets,
             rest: Default::default(),
             stretchable: Default::default(),

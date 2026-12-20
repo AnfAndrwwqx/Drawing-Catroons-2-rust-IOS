@@ -13,6 +13,7 @@ use crate::easing::{Easing, DEFAULT_STRENGTH};
 use crate::nlerp::inbetween_states_at;
 use crate::state::UnitState;
 use dc_formats::ats::{Frame, Scene};
+use std::cell::RefCell;
 
 const SRC: &str = "engine";
 
@@ -120,40 +121,84 @@ fn inbetween(index: usize, key_index: usize, a: &PlayFrame, b: &PlayFrame, t: f3
     }
 }
 
-pub fn build_timeline(scene: &Scene) -> Result<Timeline, String> {
-    let n = scene.interframes.max(0) as usize;
-    let mut keys = Vec::with_capacity(scene.frames.len());
-    for (i, f) in scene.frames.iter().enumerate() {
-        keys.push(key_frame(0, i, f)?);
-    }
-    let mut frames: Vec<PlayFrame> = Vec::with_capacity(playback_length(keys.len(), n));
-    let mut held = Vec::new();
-    for k in 0..keys.len() {
-        if k > 0 {
-            for i in 0..n {
-                let t = (i as f32 + 1.0) / (n as f32 + 1.0);
-                let idx = frames.len();
-                frames.push(inbetween(idx, k - 1, &keys[k - 1], &keys[k], t, &mut held));
-            }
+/// Таймлайн, который считает промежуточные кадры по требованию.
+/// Хранятся только ключевые кадры; кадр воспроизведения `i` собирается из двух соседних ключевых.
+/// Для сцены на сотни ключевых кадров это в тысячи раз меньше памяти, чем `Timeline`.
+pub struct LazyTimeline {
+    pub width: f32,
+    pub height: f32,
+    pub interframes: usize,
+    keys: Vec<PlayFrame>,
+    held: RefCell<Vec<String>>,
+}
+
+impl LazyTimeline {
+    pub fn new(scene: &Scene) -> Result<LazyTimeline, String> {
+        let n = scene.interframes.max(0) as usize;
+        let mut keys = Vec::with_capacity(scene.frames.len());
+        for (i, f) in scene.frames.iter().enumerate() {
+            let mut kf = key_frame(0, i, f)?;
+            kf.index = i * (n + 1);
+            keys.push(kf);
         }
-        let mut kf = keys[k].clone();
-        kf.index = frames.len();
-        frames.push(kf);
+        dc_log::info(
+            SRC,
+            format!("Таймлайн: ключевых кадров {}, промежуточных на шаг {n}, всего кадров {}", keys.len(), playback_length(keys.len(), n)),
+        );
+        Ok(LazyTimeline {
+            width: scene.width as f32,
+            height: scene.height as f32,
+            interframes: n,
+            keys,
+            held: RefCell::new(Vec::new()),
+        })
     }
-    dc_log::info(
-        SRC,
-        format!(
-            "Таймлайн: ключевых кадров {}, промежуточных на шаг {n}, всего кадров {}",
-            keys.len(),
-            frames.len()
-        ),
-    );
+
+    pub fn len(&self) -> usize {
+        playback_length(self.keys.len(), self.interframes)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Номер ключевого кадра, к которому относится кадр воспроизведения `i`.
+    pub fn key_index(&self, i: usize) -> usize {
+        i / (self.interframes + 1)
+    }
+
+    /// Кадр воспроизведения `i` (ключевой или промежуточный).
+    pub fn frame(&self, i: usize) -> Option<PlayFrame> {
+        if i >= self.len() {
+            return None;
+        }
+        let step = self.interframes + 1;
+        let (k, r) = (i / step, i % step);
+        if r == 0 {
+            let mut f = self.keys[k].clone();
+            f.index = i;
+            return Some(f);
+        }
+        let t = r as f32 / step as f32;
+        Some(inbetween(i, k, &self.keys[k], &self.keys[k + 1], t, &mut self.held.borrow_mut()))
+    }
+
+    /// Юниты, которые не удалось интерполировать (остаются на месте).
+    pub fn held_units(&self) -> Vec<String> {
+        self.held.borrow().clone()
+    }
+}
+
+/// Все кадры воспроизведения сразу (удобно для тестов; для больших сцен используйте `LazyTimeline`).
+pub fn build_timeline(scene: &Scene) -> Result<Timeline, String> {
+    let lt = LazyTimeline::new(scene)?;
+    let frames: Vec<PlayFrame> = (0..lt.len()).filter_map(|i| lt.frame(i)).collect();
     Ok(Timeline {
-        width: scene.width as f32,
-        height: scene.height as f32,
-        interframes: n,
+        width: lt.width,
+        height: lt.height,
+        interframes: lt.interframes,
         frames,
-        held_units: held,
+        held_units: lt.held_units(),
     })
 }
 
@@ -264,6 +309,29 @@ mod tests {
         let t = build_timeline(&s).unwrap();
         assert_eq!(t.held_units, vec!["a".to_string()]);
         assert_eq!(t.frames[1].units[0].state.points[0].x, 0.0);
+    }
+
+    #[test]
+    fn lazy_timeline_gives_the_same_frames_as_the_eager_one() {
+        let s = scene(
+            vec![
+                frame(0, vec![unit("a", 0.0)], Some([1.0, 0.0, 0.0, 0.0])),
+                frame(1, vec![unit("a", 100.0)], Some([2.0, 0.0, 40.0, 0.0])),
+                frame(2, vec![unit("a", 50.0)], None),
+            ],
+            4,
+        );
+        let eager = build_timeline(&s).unwrap();
+        let lazy = LazyTimeline::new(&s).unwrap();
+        assert_eq!(lazy.len(), eager.len());
+        for i in 0..lazy.len() {
+            let (a, b) = (&eager.frames[i], lazy.frame(i).unwrap());
+            assert_eq!((a.index, a.key_index, a.is_key), (b.index, b.key_index, b.is_key), "кадр {i}");
+            assert_eq!(a.units, b.units, "кадр {i}");
+            assert_eq!(a.camera, b.camera, "кадр {i}");
+            assert_eq!(lazy.key_index(i), a.key_index);
+        }
+        assert!(lazy.frame(lazy.len()).is_none());
     }
 
     #[test]

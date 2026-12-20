@@ -1,12 +1,13 @@
 //! Сессия редактирования одной сцены.
 
 use crate::affine::Affine;
+use crate::intern::Interners;
 use crate::kinematics;
 use crate::library::{remove_number, Library};
 use crate::render::{picture_move_matrix, render_frame, FrameRender};
 use dc_engine::camera::PictureMove;
 use dc_engine::state::UnitState;
-use dc_engine::timeline::{build_timeline, key_frame, Timeline};
+use dc_engine::timeline::{key_frame, LazyTimeline};
 use dc_formats::ati::Point;
 use dc_formats::ats::{read_ats, write_ats, Ats, Frame, Scene, Unit};
 use serde_json::{json, Value};
@@ -30,7 +31,10 @@ pub struct Session {
     pub current: usize,
     pub name: String,
     pub dirty: bool,
-    timeline: Option<Timeline>,
+    /// Идентификаторы имён картинок и юнитов для бинарного кадра.
+    pub names: Interners,
+    timeline: Option<LazyTimeline>,
+    clipboard: Option<Frame>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 }
@@ -98,7 +102,9 @@ impl Session {
             current: 0,
             name: name.to_string(),
             dirty: true,
+            names: Interners::default(),
             timeline: None,
+            clipboard: None,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -117,7 +123,9 @@ impl Session {
             current: 0,
             name,
             dirty: false,
+            names: Interners::default(),
             timeline: None,
+            clipboard: None,
             undo: Vec::new(),
             redo: Vec::new(),
         })
@@ -236,7 +244,8 @@ impl Session {
             .unwrap_or_else(|| base.to_string())
     }
 
-    /// Добавляет модель из пака в центр сцены на текущем кадре и на всех следующих.
+    /// Добавляет модель из пака в центр сцены на текущем кадре (как в оригинале: фигура ставится
+    /// на выделенный диапазон кадров, по умолчанию это один текущий кадр).
     pub fn add_unit(&mut self, pack: &str, sname: &str) -> Result<String, String> {
         let bytes = self
             .lib
@@ -295,24 +304,117 @@ impl Session {
             self.ats.order.push(path.clone());
             self.ats.files.insert(path, bytes);
         }
-        let from = self.current;
-        for f in self.ats.scene.frames.iter_mut().skip(from) {
-            f.units.push(unit.clone());
-        }
+        let at = self.current.min(self.frame_count() - 1);
+        self.ats.scene.frames[at].units.push(unit);
         self.lib.clear_cache();
         self.changed();
-        dc_log::info(SRC, format!("Добавлен юнит «{name}» на кадр {from} и дальше"));
+        dc_log::info(SRC, format!("Добавлен юнит «{name}» на кадр {at}"));
         Ok(name)
     }
 
-    /// Убирает юнит с текущего кадра и со всех следующих.
+    /// Убирает юнит с текущего кадра.
     pub fn remove_unit(&mut self, name: &str) -> Result<(), String> {
         self.unit_mut(name)?;
         self.push_undo();
-        let from = self.current;
-        for f in self.ats.scene.frames.iter_mut().skip(from) {
-            f.units.retain(|u| u.name != name);
+        self.frame_mut().units.retain(|u| u.name != name);
+        self.changed();
+        Ok(())
+    }
+
+    /// Копия юнита рядом с оригиналом (на текущем кадре): кнопка «КОПИР.».
+    pub fn duplicate_unit(&mut self, name: &str) -> Result<String, String> {
+        let src = self.unit_mut(name)?.clone();
+        let key = remove_number(name).to_string();
+        let new_name = self.unique_name(&key);
+        self.push_undo();
+        let mut copy = src;
+        copy.name = new_name.clone();
+        copy.arrange += 1;
+        for p in &mut copy.points {
+            p.x += 24.0;
+            p.y += 24.0;
         }
+        self.frame_mut().units.push(copy);
+        self.changed();
+        Ok(new_name)
+    }
+
+    /// Выбирает «кадр предмета» (набор картинок, `state`).
+    pub fn set_state(&mut self, name: &str, state: i64) -> Result<(), String> {
+        let key = remove_number(name).to_string();
+        let states = self
+            .lib
+            .item_for(&key, &self.ats.files)
+            .map(|it| it.states())
+            .ok_or_else(|| format!("модель «{key}» не найдена"))?;
+        if !states.contains(&state) {
+            return Err(format!("у предмета нет кадра {state}"));
+        }
+        self.push_undo();
+        self.unit_mut(name)?.state = Some(state);
+        self.changed();
+        Ok(())
+    }
+
+    /// Сведения о предмете для окна «Информация о предмете».
+    pub fn unit_info(&mut self, name: &str) -> Result<Value, String> {
+        let (scale_now, state, flipped, alpha) = {
+            let u = self.unit_mut(name)?;
+            (u.scale, u.state.unwrap_or(0), u.flipped, u.alpha)
+        };
+        let key = remove_number(name).to_string();
+        let (pack, sname) = key.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+        let mut v = json!({
+            "name": name,
+            "key": key,
+            "pack": pack,
+            "item": sname,
+            "scale_now": scale_now,
+            "state": state,
+            "flipped": flipped,
+            "alpha": alpha,
+            "found": false
+        });
+        if let Some(it) = self.lib.item_for(&key, &self.ats.files) {
+            let states = it.states();
+            let multiframed = it.ati.meta.as_ref().and_then(|m| m.get("multiframed")).map_or(false, |x| {
+                x.as_bool().unwrap_or_else(|| x.as_str().map_or(false, |t| t.eq_ignore_ascii_case("true")))
+            });
+            v["found"] = json!(true);
+            v["item_name"] = json!(it.ati.name().unwrap_or(&sname));
+            v["author"] = json!(it.ati.author().unwrap_or(""));
+            v["scale_default"] = json!(it.ati.scale().unwrap_or(1.0));
+            v["states"] = json!(states);
+            v["frames"] = json!(states.len());
+            v["multiframed"] = json!(multiframed || states.len() > 1);
+        }
+        if let Some(p) = self.lib.pack_info(&pack) {
+            v["pack_human"] = json!(p.human_name);
+            if let Some((_, _, set)) = p.items.iter().find(|(s, _, _)| *s == sname) {
+                v["set"] = json!(set);
+            }
+        }
+        Ok(v)
+    }
+
+    // ----- буфер кадра -----
+
+    pub fn copy_frame(&mut self) {
+        self.clipboard = Some(self.ats.scene.frames[self.current.min(self.frame_count() - 1)].clone());
+    }
+
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    /// Заменяет содержимое текущего кадра скопированным.
+    pub fn paste_frame(&mut self) -> Result<(), String> {
+        let src = self.clipboard.clone().ok_or("буфер пуст: сначала скопируйте кадр")?;
+        self.push_undo();
+        let f = self.frame_mut();
+        let id = f.id;
+        *f = src;
+        f.id = id;
         self.changed();
         Ok(())
     }
@@ -449,12 +551,12 @@ impl Session {
         let i = self.current.min(self.frame_count() - 1);
         let pf = key_frame(i, i, &self.ats.scene.frames[i])?;
         let (w, h) = (self.ats.scene.width as f32, self.ats.scene.height as f32);
-        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files))
+        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, true))
     }
 
     fn ensure_timeline(&mut self) -> Result<(), String> {
         if self.timeline.is_none() {
-            self.timeline = Some(build_timeline(&self.ats.scene)?);
+            self.timeline = Some(LazyTimeline::new(&self.ats.scene)?);
         }
         Ok(())
     }
@@ -468,19 +570,25 @@ impl Session {
     pub fn render_playback(&mut self, i: usize) -> Result<FrameRender, String> {
         self.ensure_timeline()?;
         let t = self.timeline.as_ref().ok_or("нет таймлайна")?;
-        let pf = t.frames.get(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?.clone();
+        let pf = t.frame(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?;
         let (w, h) = (t.width, t.height);
-        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files))
+        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, false))
     }
 
     /// Ключевой кадр, к которому относится кадр воспроизведения `i` (для подсветки в ленте).
     pub fn playback_key_index(&mut self, i: usize) -> Result<usize, String> {
         self.ensure_timeline()?;
         let t = self.timeline.as_ref().ok_or("нет таймлайна")?;
-        Ok(t.frames.get(i).map_or(0, |f| f.key_index))
+        Ok(t.key_index(i))
     }
 
-    /// PNG картинки по идентификатору из `RenderItem::image` (`ключ|файл`).
+    /// PNG картинки по числовому идентификатору из бинарного кадра.
+    pub fn image_by_id(&mut self, id: u32) -> Option<Vec<u8>> {
+        let name = self.names.images.get(id)?.to_string();
+        self.image(&name)
+    }
+
+    /// PNG картинки по строке `ключ|файл`.
     pub fn image(&mut self, id: &str) -> Option<Vec<u8>> {
         let (key, bm) = id.split_once('|')?;
         let item = self.lib.item_for(key, &self.ats.files)?;
@@ -530,6 +638,7 @@ impl Session {
             "camera": [cam.scale, cam.rotate, cam.tx, cam.ty],
             "can_undo": self.can_undo(),
             "can_redo": self.can_redo(),
+            "can_paste": self.has_clipboard(),
             "dirty": self.dirty
         })
     }
@@ -711,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_unit_removes_it_from_following_frames_only() {
+    fn removing_a_unit_affects_only_the_current_frame() {
         let mut s = session_with_unit();
         s.add_frame();
         s.add_frame();
@@ -719,7 +828,50 @@ mod tests {
         s.remove_unit("p:arm").unwrap();
         assert_eq!(s.ats.scene.frames[0].units.len(), 1);
         assert_eq!(s.ats.scene.frames[1].units.len(), 0);
-        assert_eq!(s.ats.scene.frames[2].units.len(), 0);
+        assert_eq!(s.ats.scene.frames[2].units.len(), 1);
         assert!(s.remove_unit("p:arm").is_err());
+    }
+
+    #[test]
+    fn duplicate_unit_makes_an_offset_copy_with_a_new_name() {
+        let mut s = session_with_unit();
+        let n = s.duplicate_unit("p:arm").unwrap();
+        assert_eq!(n, "p:arm#1");
+        let f = &s.ats.scene.frames[0];
+        assert_eq!(f.units.len(), 2);
+        assert_eq!(f.units[1].points[0].x, 124.0);
+        assert_eq!(f.units[1].arrange, f.units[0].arrange + 1);
+        assert_eq!(s.duplicate_unit("p:arm").unwrap(), "p:arm#2");
+        assert!(s.duplicate_unit("нет").is_err());
+    }
+
+    #[test]
+    fn frame_copy_and_paste_replace_the_current_frame_keeping_its_id() {
+        let mut s = session_with_unit();
+        assert!(s.paste_frame().is_err(), "буфер пуст");
+        s.add_frame();
+        s.drag_point("p:arm", 2, 100.0, 130.0).unwrap();
+        s.transform_camera(10.0, 0.0, 1.0, 0.0, 0.0, 0.0).unwrap();
+        s.copy_frame();
+        assert!(s.has_clipboard());
+        s.select_frame(0).unwrap();
+        s.paste_frame().unwrap();
+        let f = &s.ats.scene.frames[0];
+        assert_eq!(f.id, 0);
+        assert!((f.units[0].points[1].y - 110.0).abs() < 1e-9);
+        assert!((s.camera().tx - 10.0).abs() < 1e-4);
+        assert!(s.undo());
+        assert_eq!(s.ats.scene.frames[0].units[0].points[1].x, 110.0);
+    }
+
+    #[test]
+    fn unit_info_for_a_missing_model_is_still_reported() {
+        let mut s = session_with_unit();
+        let v = s.unit_info("p:arm").unwrap();
+        assert_eq!(v["found"], false);
+        assert_eq!(v["pack"], "p");
+        assert_eq!(v["item"], "arm");
+        assert!(s.unit_info("нет").is_err());
+        assert!(s.set_state("p:arm", 1).is_err(), "у ненайденной модели нет кадров");
     }
 }

@@ -204,6 +204,49 @@ pub unsafe extern "C" fn dc_editor_save(e: *mut DcEditor, out_len: *mut usize) -
     }
 }
 
+/// Кадр в компактном бинарном виде (формат — `dc_editor::api::encode_frame`).
+/// `mode` 0 — ключевой кадр редактора (с точками), 1 — кадр воспроизведения `index`.
+/// Вернёт null при ошибке. Освободить `dc_bytes_free`.
+///
+/// # Safety
+/// `out_len` — указатель на usize.
+#[no_mangle]
+pub unsafe extern "C" fn dc_editor_render_bin(e: *mut DcEditor, mode: i32, index: i32, out_len: *mut usize) -> *mut u8 {
+    let Some(s) = editor(e) else { return std::ptr::null_mut() };
+    match dc_editor::api::render_bin(s, mode, index.max(0) as usize) {
+        Ok(b) => leak_bytes(b, out_len),
+        Err(err) => {
+            dc_log::warn("editor", format!("Кадр не построен: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Строка по числовому идентификатору из бинарного кадра: `kind` 0 — картинка (`ключ|файл`), 1 — имя юнита.
+/// Вернёт null, если такого id нет. Освободить `dc_log_free_string`.
+#[no_mangle]
+pub extern "C" fn dc_editor_name(e: *mut DcEditor, kind: i32, id: u32) -> *mut c_char {
+    let Some(s) = editor(e) else { return std::ptr::null_mut() };
+    let name = if kind == 0 { s.names.images.get(id) } else { s.names.units.get(id) };
+    match name {
+        Some(n) => to_c(n.to_string()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// PNG картинки по числовому идентификатору из бинарного кадра. Освободить `dc_bytes_free`.
+///
+/// # Safety
+/// `out_len` — указатель на usize.
+#[no_mangle]
+pub unsafe extern "C" fn dc_editor_image_by_id(e: *mut DcEditor, id: u32, out_len: *mut usize) -> *mut u8 {
+    let Some(s) = editor(e) else { return std::ptr::null_mut() };
+    match s.image_by_id(id) {
+        Some(b) => leak_bytes(b, out_len),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// # Safety
 /// Указатель и длина из `dc_editor_image` / `dc_editor_save`.
 #[no_mangle]
@@ -238,6 +281,14 @@ mod tests {
             let again = dc_editor_open(bytes, len, name.as_ptr());
             assert!(!again.is_null());
             dc_bytes_free(bytes, len);
+            // бинарный кадр и имена
+            let mut blen = 0usize;
+            let frame = dc_editor_render_bin(again, 0, 0, &mut blen);
+            assert!(!frame.is_null() && blen >= 72);
+            dc_bytes_free(frame, blen);
+            assert!(dc_editor_render_bin(again, 1, 99, &mut blen).is_null());
+            assert!(dc_editor_name(again, 0, 12345).is_null());
+            assert!(dc_editor_image_by_id(again, 12345, &mut blen).is_null());
             // ошибочные вызовы не падают
             let bad = CString::new("плохо").unwrap();
             let r = dc_editor_exec(again, bad.as_ptr());

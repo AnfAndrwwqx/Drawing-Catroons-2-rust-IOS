@@ -72,6 +72,16 @@ pub fn exec(s: &mut Session, cmd: &str) -> String {
                 f64_arg(&c, "py")? as f32,
             )?,
             "reset_camera" => s.reset_camera(),
+            "duplicate_unit" => {
+                let n = s.duplicate_unit(str_arg(&c, "name")?)?;
+                extra = json!({"unit": n});
+            }
+            "set_state" => s.set_state(str_arg(&c, "name")?, i64_arg(&c, "state")?)?,
+            "unit_info" => {
+                extra = s.unit_info(str_arg(&c, "name")?)?;
+            }
+            "copy_frame" => s.copy_frame(),
+            "paste_frame" => s.paste_frame()?,
             "undo" => {
                 extra = json!({"done": s.undo()});
             }
@@ -107,22 +117,23 @@ pub fn exec(s: &mut Session, cmd: &str) -> String {
     }
 }
 
-fn render_to_json(r: &FrameRender, with_handles: bool) -> Value {
+fn render_to_json(r: &FrameRender, s: &Session, with_handles: bool) -> Value {
+    let uname = |id: u32| s.names.units.get(id).unwrap_or("").to_string();
     let groups: Vec<Value> = r
         .groups
         .iter()
         .map(|g| {
             json!({
-                "unit": g.unit,
+                "unit": uname(g.unit),
                 "alpha": num(g.alpha),
-                "items": g.items.iter().map(|i| json!({"image": i.image, "m": arr(&i.m)})).collect::<Vec<_>>()
+                "items": g.items.iter().map(|i| json!({"image": s.names.images.get(i.image).unwrap_or(""), "m": arr(&i.m)})).collect::<Vec<_>>()
             })
         })
         .collect();
     let handles: Vec<Value> = if with_handles {
         r.handles
             .iter()
-            .map(|h| json!({"unit": h.unit, "id": h.id, "x": num(h.x), "y": num(h.y), "parent": h.parent, "base": h.base}))
+            .map(|h| json!({"unit": uname(h.unit), "id": h.id, "x": num(h.x), "y": num(h.y), "parent": h.parent, "base": h.base}))
             .collect()
     } else {
         Vec::new()
@@ -152,10 +163,75 @@ pub fn render_json(s: &mut Session, mode: i32, index: usize) -> String {
                     format!("кадр: нет картинок {}, нет моделей {:?}", r.missing_images, r.missing_items),
                 );
             }
-            json!({"ok": true, "frame": render_to_json(&r, mode == 0)}).to_string()
+            json!({"ok": true, "frame": render_to_json(&r, s, mode == 0)}).to_string()
         }
         Err(e) => err(e),
     }
+}
+
+// ----- бинарный кадр -----
+
+/// Метка формата бинарного кадра («CDC2»).
+pub const BIN_MAGIC: u32 = 0x3243_4443;
+
+fn put_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn put_i32(b: &mut Vec<u8>, v: i32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn put_f32(b: &mut Vec<u8>, v: f32) {
+    b.extend_from_slice(&(if v.is_finite() { v } else { 0.0 }).to_le_bytes());
+}
+fn put_m(b: &mut Vec<u8>, m: &[f32; 6]) {
+    for v in m {
+        put_f32(b, *v);
+    }
+}
+
+/// Кадр в компактном бинарном виде (все числа little-endian):
+///
+/// ```text
+/// u32 магия, f32 ширина, f32 высота, f32[6] камера, f32[6] матрица фона, u32 цвет фона ARGB,
+/// u32 число групп, для каждой группы: u32 id юнита, f32 прозрачность, u32 число картинок,
+///   для каждой картинки: u32 id картинки, f32[6] матрица;
+/// u32 число точек, для каждой: u32 id юнита, i32 id точки, f32 x, f32 y, i32 родитель (-1 нет), u32 база (0/1)
+/// ```
+pub fn encode_frame(r: &FrameRender) -> Vec<u8> {
+    let items: usize = r.groups.iter().map(|g| g.items.len()).sum();
+    let mut b = Vec::with_capacity(96 + r.groups.len() * 12 + items * 28 + r.handles.len() * 24);
+    put_u32(&mut b, BIN_MAGIC);
+    put_f32(&mut b, r.width);
+    put_f32(&mut b, r.height);
+    put_m(&mut b, &r.camera);
+    put_m(&mut b, &r.bg_matrix);
+    put_u32(&mut b, r.bg_argb);
+    put_u32(&mut b, r.groups.len() as u32);
+    for g in &r.groups {
+        put_u32(&mut b, g.unit);
+        put_f32(&mut b, g.alpha);
+        put_u32(&mut b, g.items.len() as u32);
+        for it in &g.items {
+            put_u32(&mut b, it.image);
+            put_m(&mut b, &it.m);
+        }
+    }
+    put_u32(&mut b, r.handles.len() as u32);
+    for h in &r.handles {
+        put_u32(&mut b, h.unit);
+        put_i32(&mut b, h.id as i32);
+        put_f32(&mut b, h.x);
+        put_f32(&mut b, h.y);
+        put_i32(&mut b, h.parent.map_or(-1, |p| p as i32));
+        put_u32(&mut b, h.base as u32);
+    }
+    b
+}
+
+/// Бинарный кадр: `mode` 0 — редактор (с точками), 1 — воспроизведение `index`.
+pub fn render_bin(s: &mut Session, mode: i32, index: usize) -> Result<Vec<u8>, String> {
+    let r = if mode == 0 { s.render_edit()? } else { s.render_playback(index)? };
+    Ok(encode_frame(&r))
 }
 
 #[cfg(test)]
@@ -214,6 +290,39 @@ mod tests {
         let v = ok(&render_json(&mut s, 1, 0));
         assert!(v["frame"]["handles"].as_array().unwrap().is_empty());
         let v: Value = serde_json::from_str(&render_json(&mut s, 1, 99)).unwrap();
+        assert_eq!(v["ok"], false);
+    }
+
+    fn u32_at(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    #[test]
+    fn binary_frame_has_the_documented_layout() {
+        let mut s = Session::new_scene(480.0, 320.0, "bin");
+        let b = render_bin(&mut s, 0, 0).unwrap();
+        assert_eq!(u32_at(&b, 0), BIN_MAGIC);
+        assert_eq!(f32::from_le_bytes([b[4], b[5], b[6], b[7]]), 480.0);
+        // магия, w, h, камера(6), фон(6), цвет = 4*(3+6+6+1) = 64 байта; дальше число групп
+        assert_eq!(u32_at(&b, 60), 0xFFFF_FFFF, "белый фон");
+        assert_eq!(u32_at(&b, 64), 0, "групп нет");
+        assert_eq!(u32_at(&b, 68), 0, "точек нет");
+        assert_eq!(b.len(), 72);
+        assert!(render_bin(&mut s, 1, 99).is_err());
+    }
+
+    #[test]
+    fn new_ops_are_available_through_json() {
+        let mut s = Session::new_scene(480.0, 320.0, "ops");
+        ok(&exec(&mut s, r#"{"op":"copy_frame"}"#));
+        let v = ok(&exec(&mut s, r#"{"op":"state"}"#));
+        assert_eq!(v["state"]["can_paste"], true);
+        ok(&exec(&mut s, r#"{"op":"paste_frame"}"#));
+        let v: Value = serde_json::from_str(&exec(&mut s, r#"{"op":"unit_info","name":"нет"}"#)).unwrap();
+        assert_eq!(v["ok"], false);
+        let v: Value = serde_json::from_str(&exec(&mut s, r#"{"op":"set_state","name":"a:b","state":0}"#)).unwrap();
+        assert_eq!(v["ok"], false);
+        let v: Value = serde_json::from_str(&exec(&mut s, r#"{"op":"duplicate_unit","name":"a:b"}"#)).unwrap();
         assert_eq!(v["ok"], false);
     }
 
