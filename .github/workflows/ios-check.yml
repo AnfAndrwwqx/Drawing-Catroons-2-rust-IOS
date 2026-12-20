@@ -129,7 +129,9 @@ jobs:
           if-no-files-found: error
 
       # Каждая сборка с ветки тоже попадает в Releases — оттуда .ipa качается без входа в GitHub.
+      # Релиз только для своих сборок (push в ветку и ручной запуск): на PR это лишний шум.
       - name: Опубликовать .ipa в Releases
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: check-${{ github.run_number }}
