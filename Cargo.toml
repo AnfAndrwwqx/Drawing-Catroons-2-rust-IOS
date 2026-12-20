@@ -1,3 +1,0 @@
-[workspace]
-resolver = "2"
-members = ["crates/dc-log", "crates/dc-formats", "crates/dc-engine", "crates/dc-editor", "crates/dc-ffi"]
