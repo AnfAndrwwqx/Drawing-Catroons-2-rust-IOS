@@ -556,7 +556,8 @@ impl Session {
 
     fn ensure_timeline(&mut self) -> Result<(), String> {
         if self.timeline.is_none() {
-            self.timeline = Some(LazyTimeline::new(&self.ats.scene)?);
+            let tweens = crate::tweens::manager_from_ats(&self.ats);
+            self.timeline = Some(LazyTimeline::with_tweens(&self.ats.scene, tweens)?);
         }
         Ok(())
     }
