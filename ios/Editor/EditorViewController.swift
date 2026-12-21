@@ -266,9 +266,13 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
 
             canvas.topAnchor.constraint(equalTo: view.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            canvas.leadingAnchor.constraint(equalTo: panel.trailingAnchor),
+            // Панель действий лежит **поверх** холста и больше не сжимает его:
+            // раньше при открытии «РЕДАКТ.» холст становился на 96 точек уже,
+            // сцена съезжала влево и правый край обрезался.
+            canvas.leadingAnchor.constraint(equalTo: rail.trailingAnchor),
             canvas.trailingAnchor.constraint(equalTo: strip.leadingAnchor)
         ])
+        view.bringSubviewToFront(panel)
     }
 
     // MARK: - Панель действий
@@ -395,6 +399,7 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
         let sheet = TweenSheet(editor: editor,
                                currentFrame: editor.state?.current ?? 0,
                                selectedUnit: canvas.selectedUnit) { [weak self] in
+            self?.canvas.reload()
             self?.refreshUI()
         }
         let host = UIHostingController(rootView: sheet)

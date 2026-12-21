@@ -207,6 +207,55 @@ pub fn save_kind(ats: &mut Ats, manager: &TweenManager, kind: SpanKind) {
     }
 }
 
+/// После вставки кадров сдвигает диапазоны: те, что правее вставки, переезжают,
+/// а те, что накрывают саму вставку, снимаются (их концы больше не совпадают с кадрами).
+pub fn shift_after_insert(ats: &mut Ats, at: usize, count: usize) {
+    let manager = manager_from_ats(ats);
+    let mut shifted = TweenManager::new();
+    let mut dropped = 0;
+    let shift = |span: Span| -> Option<Span> {
+        if span.from > at {
+            Some(Span { from: span.from + count, to: span.to + count, ..span })
+        } else if span.to > at {
+            None
+        } else {
+            Some(span)
+        }
+    };
+    for unit in manager.units() {
+        for range in manager.unit_ranges(unit) {
+            match shift(range.span) {
+                Some(span) => {
+                    let _ = shifted.register_unit(AutoTweenRange::new(unit, span));
+                }
+                None => dropped += 1,
+            }
+        }
+    }
+    for span in manager.camera_spans() {
+        match shift(*span) {
+            Some(s2) => {
+                let _ = shifted.register_camera(s2);
+            }
+            None => dropped += 1,
+        }
+    }
+    for span in manager.background_spans() {
+        match shift(*span) {
+            Some(s2) => {
+                let _ = shifted.register_background(s2);
+            }
+            None => dropped += 1,
+        }
+    }
+    if dropped > 0 {
+        dc_log::warn(SRC, format!("после вставки кадров снято диапазонов авто-твинов: {dropped}"));
+    }
+    save_kind(ats, &shifted, SpanKind::Unit);
+    save_kind(ats, &shifted, SpanKind::Camera);
+    save_kind(ats, &shifted, SpanKind::Background);
+}
+
 /// Все диапазоны сцены. Пустой менеджер — обычная линейная интерполяция.
 pub fn manager_from_ats(ats: &Ats) -> TweenManager {
     let mut manager = TweenManager::new();

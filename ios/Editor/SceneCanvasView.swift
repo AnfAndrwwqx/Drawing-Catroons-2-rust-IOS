@@ -259,23 +259,58 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         if let f = lastFrame { apply(f) }
     }
 
+    private var lastBoundsSize = CGSize.zero
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        if !fitted, lastFrame != nil { fitScene() }
+        let size = bounds.size
+        if size != lastBoundsSize {
+            if !fitted, lastFrame != nil {
+                fitScene()
+            } else if lastBoundsSize != .zero, size.width > 1, size.height > 1 {
+                // Холст изменил размер (панель, поворот экрана): держим содержимое по центру,
+                // а не оставляем его висеть в углу с обрезанным краем.
+                let dx = (size.width - lastBoundsSize.width) / 2
+                let dy = (size.height - lastBoundsSize.height) / 2
+                if abs(dx) > 0.5 || abs(dy) > 0.5 {
+                    viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: dx, y: dy))
+                    applyViewTransform()
+                    refreshOverlay()
+                }
+            }
+            lastBoundsSize = size
+        }
     }
 
-    /// Вписывает сцену в экран.
+    /// Вписывает в экран **всё содержимое кадра**, а не только прямоугольник сцены.
+    ///
+    /// В правке позы точки персонажа часто уходят за кадр (в оригинале это нормально), и раньше
+    /// они оказывались за краем холста — «часть объектов не видно». Теперь рамка вписывания
+    /// считается по объединению кадра и всех точек скелетов.
     func fitScene() {
         guard bounds.width > 10, bounds.height > 10, let f = lastFrame else { return }
-        // В правке позы оставляем поля, в камере и на воспроизведении кадр занимает весь холст.
+        // В камере и на воспроизведении показываем ровно кадр, в правке позы — весь скелет.
         let margin: CGFloat = isPreviewing ? 2 : 16
-        let s = min((bounds.width - margin * 2) / f.width, (bounds.height - margin * 2) / f.height)
-        let tx = (bounds.width - f.width * s) / 2
-        let ty = (bounds.height - f.height * s) / 2
+        let content = isPreviewing ? CGRect(x: 0, y: 0, width: f.width, height: f.height) : contentBounds(f)
+        let w = max(content.width, 1)
+        let h = max(content.height, 1)
+        let s = min((bounds.width - margin * 2) / w, (bounds.height - margin * 2) / h)
+        let tx = (bounds.width - w * s) / 2 - content.minX * s
+        let ty = (bounds.height - h * s) / 2 - content.minY * s
         viewMatrix = CGAffineTransform(scaleX: s, y: s).concatenating(CGAffineTransform(translationX: tx, y: ty))
         fitted = true
         applyViewTransform()
         reapply()
+    }
+
+    /// Прямоугольник всего, что нужно видеть в правке позы: кадр сцены плюс все точки скелетов
+    /// (с запасом под радиус маркера), чтобы ни одна точка не осталась за краем.
+    private func contentBounds(_ f: BinFrame) -> CGRect {
+        var r = CGRect(x: 0, y: 0, width: f.width, height: f.height)
+        for h in f.handles {
+            r = r.union(CGRect(x: CGFloat(h.x) - 14, y: CGFloat(h.y) - 14, width: 28, height: 28))
+        }
+        return r
     }
 
     /// Показываем то, что видит камера: воспроизведение или режим правки камеры.
@@ -455,6 +490,30 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         return bestUnit.flatMap { name(of: $0) }
     }
 
+    /// Кость под пальцем: возвращает дочернюю точку (её и тянем — кость повернётся вокруг родителя).
+    private func hitBoneHandle(at p: CGPoint) -> (unit: String, id: Int, pos: CGPoint)? {
+        guard let f = lastFrame else { return nil }
+        var pos: [UInt64: CGPoint] = [:]
+        func key(_ unit: UInt32, _ id: Int32) -> UInt64 { (UInt64(unit) << 32) | UInt64(UInt32(bitPattern: id)) }
+        for h in f.handles { pos[key(h.unit, h.id)] = CGPoint(x: h.x, y: h.y).applying(viewMatrix) }
+        var best: (unit: String, id: Int, pos: CGPoint)?
+        var bestD: CGFloat = 26
+        for h in f.handles where h.parent >= 0 {
+            guard let b = pos[key(h.unit, h.id)], let a = pos[key(h.unit, h.parent)] else { continue }
+            let abx = b.x - a.x, aby = b.y - a.y
+            let len2 = abx * abx + aby * aby
+            var t: CGFloat = 0
+            if len2 > 0.0001 { t = max(0, min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / len2)) }
+            let d = hypot(a.x + abx * t - p.x, a.y + aby * t - p.y)
+            guard let n = name(of: h.unit) else { continue }
+            if d < bestD {
+                bestD = d
+                best = (n, Int(h.id), CGPoint(x: h.x, y: h.y))
+            }
+        }
+        return best
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
@@ -491,11 +550,18 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
             drag = nil
             cameraEditing = false
             let p = g.location(in: self)
-            if mode == .pose, g.numberOfTouches == 1, let h = hitHandle(at: p) {
+            // Палец к моменту .began уже сдвинулся: ищем точку там, где касание началось,
+            // иначе быстрое движение «мимо» точки уводило жест в перемещение холста.
+            let t0 = g.translation(in: self)
+            let start = CGPoint(x: p.x - t0.x, y: p.y - t0.y)
+            // Сначала точка, потом кость: палец, попавший по кости, вращает её (тянем дочернюю точку).
+            let target = hitHandle(at: start) ?? hitHandle(at: p)
+                ?? hitBoneHandle(at: start) ?? hitBoneHandle(at: p)
+            if mode == .pose, g.numberOfTouches == 1, let h = target {
                 selectUnit(h.unit)
                 editor?.exec(["op": "begin_edit"])
-                let s = toScene(p)
-                drag = (h.unit, h.id, CGPoint(x: h.pos.x - s.x, y: h.pos.y - s.y))
+                let sc = toScene(p)
+                drag = (h.unit, h.id, CGPoint(x: h.pos.x - sc.x, y: h.pos.y - sc.y))
             } else if mode == .camera {
                 editor?.exec(["op": "begin_edit"])
                 cameraEditing = true
