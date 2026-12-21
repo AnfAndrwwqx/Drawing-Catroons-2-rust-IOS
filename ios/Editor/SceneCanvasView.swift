@@ -490,6 +490,30 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         return bestUnit.flatMap { name(of: $0) }
     }
 
+    /// Кость под пальцем: возвращает дочернюю точку (её и тянем — кость повернётся вокруг родителя).
+    private func hitBoneHandle(at p: CGPoint) -> (unit: String, id: Int, pos: CGPoint)? {
+        guard let f = lastFrame else { return nil }
+        var pos: [UInt64: CGPoint] = [:]
+        func key(_ unit: UInt32, _ id: Int32) -> UInt64 { (UInt64(unit) << 32) | UInt64(UInt32(bitPattern: id)) }
+        for h in f.handles { pos[key(h.unit, h.id)] = CGPoint(x: h.x, y: h.y).applying(viewMatrix) }
+        var best: (unit: String, id: Int, pos: CGPoint)?
+        var bestD: CGFloat = 26
+        for h in f.handles where h.parent >= 0 {
+            guard let b = pos[key(h.unit, h.id)], let a = pos[key(h.unit, h.parent)] else { continue }
+            let abx = b.x - a.x, aby = b.y - a.y
+            let len2 = abx * abx + aby * aby
+            var t: CGFloat = 0
+            if len2 > 0.0001 { t = max(0, min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / len2)) }
+            let d = hypot(a.x + abx * t - p.x, a.y + aby * t - p.y)
+            guard let n = name(of: h.unit) else { continue }
+            if d < bestD {
+                bestD = d
+                best = (n, Int(h.id), CGPoint(x: h.x, y: h.y))
+            }
+        }
+        return best
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
@@ -530,11 +554,14 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
             // иначе быстрое движение «мимо» точки уводило жест в перемещение холста.
             let t0 = g.translation(in: self)
             let start = CGPoint(x: p.x - t0.x, y: p.y - t0.y)
-            if mode == .pose, g.numberOfTouches == 1, let h = hitHandle(at: start) ?? hitHandle(at: p) {
+            // Сначала точка, потом кость: палец, попавший по кости, вращает её (тянем дочернюю точку).
+            let target = hitHandle(at: start) ?? hitHandle(at: p)
+                ?? hitBoneHandle(at: start) ?? hitBoneHandle(at: p)
+            if mode == .pose, g.numberOfTouches == 1, let h = target {
                 selectUnit(h.unit)
                 editor?.exec(["op": "begin_edit"])
-                let s = toScene(p)
-                drag = (h.unit, h.id, CGPoint(x: h.pos.x - s.x, y: h.pos.y - s.y))
+                let sc = toScene(p)
+                drag = (h.unit, h.id, CGPoint(x: h.pos.x - sc.x, y: h.pos.y - sc.y))
             } else if mode == .camera {
                 editor?.exec(["op": "begin_edit"])
                 cameraEditing = true
