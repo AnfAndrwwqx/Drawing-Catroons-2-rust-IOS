@@ -112,6 +112,26 @@ impl UnitState {
         self.scale *= k;
     }
 
+    /// Порт `UnitState.shiftBy(dx, dy, withSlaves)`: переносит все точки юнита.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        for p in &mut self.points {
+            p.x += dx;
+            p.y += dy;
+        }
+    }
+
+    /// Порт `UnitState.applyMatrix(setRotate(...))`: поворот всех точек вокруг (bx, by) на `degrees`.
+    pub fn rotate_around(&mut self, bx: f32, by: f32, degrees: f32) {
+        let rad = degrees.to_radians();
+        let (sin, cos) = (rad.sin(), rad.cos());
+        for p in &mut self.points {
+            let dx = p.x - bx;
+            let dy = p.y - by;
+            p.x = bx + dx * cos - dy * sin;
+            p.y = by + dx * sin + dy * cos;
+        }
+    }
+
     /// Порт `UnitState.scaleAt`: приводит юнит к новому масштабу `new_scale` относительно (bx, by).
     pub fn scale_at(&mut self, bx: f32, by: f32, new_scale: f32) {
         let k = 1.0 / self.scale;

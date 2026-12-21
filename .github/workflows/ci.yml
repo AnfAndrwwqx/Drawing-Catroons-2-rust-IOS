@@ -11,7 +11,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Тесты
-        run: cargo test --workspace 2>&1 | tee test.log
+        run: |
+          # Без pipefail провал `cargo test` прятался за `tee`: шаг «проходил», а тесты
+          # могли не собраться. Проверяем код возврата явно.
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee test.log
       # Если тесты упали, ошибки выводятся аннотациями: их видно в интерфейсе GitHub
       # и можно прочитать через API, даже когда логи недоступны.
       - name: Ошибки в аннотации

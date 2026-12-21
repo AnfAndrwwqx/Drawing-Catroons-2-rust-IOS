@@ -2,6 +2,7 @@
 //! В сцене хранится строкой «масштаб поворот dx dy», например `1.0 0.0 0.0 0.0`.
 
 use crate::easing::{sample, Easing};
+use crate::state::UnitState;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PictureMove {
@@ -45,9 +46,9 @@ impl PictureMove {
 pub const DEFAULT_SHAKE_FREQUENCY: f32 = 6.0;
 pub const DEFAULT_CARTWHEEL_TURNS: f32 = 3.0;
 const MIN_CARTWHEEL_TURNS: f32 = 1.0;
-const MAX_CARTWHEEL_TURNS: f32 = 12.0;
-const SHAKE_AMPLITUDE_SCALE: f64 = 1.5;
-const SHAKE_BASE_AMPLITUDE: f32 = 12.0;
+const MAX_CARTWHEEL_TURNS: f32 = 3.0;
+const SHAKE_AMPLITUDE_SCALE: f64 = 1.0;
+const SHAKE_BASE_AMPLITUDE: f32 = 3.0;
 const SHAKE_DYNAMIC_FACTOR: f32 = 0.15;
 
 pub fn clamp_cartwheel_turns(f: f32) -> f32 {
@@ -66,6 +67,52 @@ pub fn compute_shake_offset(distance: f32, strength: f32, frequency: f32, t: f32
 /// Плавный прогресс вращения «колеса».
 pub fn cartwheel_spin_progress(t: f32, strength: f32) -> f32 {
     t + ((t * t * (3.0 - 2.0 * t)) - t) * strength.max(0.0).min(1.0)
+}
+
+/// Порт `CameraMoveInterpolator.applyUnitShake`: сдвигает юнит вдоль оси тряски.
+/// Работает только для `SHAKE_X`/`SHAKE_Y`; амплитуда зависит от того, как далеко
+/// уехал юнит между кадрами, и от силы кривой.
+pub fn apply_unit_shake(
+    state: &mut UnitState,
+    a: &UnitState,
+    b: &UnitState,
+    easing: Easing,
+    strength: f32,
+    frequency: f32,
+    t: f32,
+) {
+    let axis_x = match easing {
+        Easing::ShakeX => true,
+        Easing::ShakeY => false,
+        _ => return,
+    };
+    let (Some(pa), Some(pb)) = (a.base(), b.base()) else {
+        return;
+    };
+    let delta = if axis_x { (pa.x - pb.x).abs() } else { (pa.y - pb.y).abs() };
+    let off = compute_shake_offset(delta, strength, frequency, t);
+    if axis_x {
+        state.shift(off, 0.0);
+    } else {
+        state.shift(0.0, off);
+    }
+}
+
+/// Порт `CameraMoveInterpolator.applyUnitCartwheel`: проворачивает юнит вокруг
+/// его базовой точки на `±360° * обороты * прогресс`.
+pub fn apply_unit_cartwheel(state: &mut UnitState, easing: Easing, strength: f32, turns: f32, t: f32) {
+    let dir = match easing {
+        Easing::CartwheelCw => 1.0,
+        Easing::CartwheelCcw => -1.0,
+        _ => return,
+    };
+    let (bx, by) = match state.base() {
+        Some(p) => (p.x, p.y),
+        None => return,
+    };
+    let spin = cartwheel_spin_progress(t, strength);
+    let angle = dir * 360.0 * clamp_cartwheel_turns(turns) * spin;
+    state.rotate_around(bx, by, angle);
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -148,11 +195,11 @@ mod tests {
     fn shake_moves_only_along_its_axis_and_ends_in_place() {
         let a = PictureMove::default();
         let b = PictureMove { tx: 100.0, ..Default::default() };
-        // при t = 1/8 и частоте 6 синус равен -1; расстояние берётся по оси тряски (Y): 0, поэтому
-        // амплитуда минимальная: -max(12, 0) * 1.5 = -18
+        // при t = 1/8 и частоте 6 синус равен -1; расстояние берётся по оси тряски (Y): 0,
+        // поэтому амплитуда минимальная: -max(3, 0 * 0.15) * 1 = -3
         let m = tween(&a, &b, Easing::ShakeY, 1.0, 6.0, 0.125);
         assert_eq!(m.tx, 12.5);
-        assert!((m.ty + 18.0).abs() < 1e-3, "{}", m.ty);
+        assert!((m.ty + 3.0).abs() < 1e-3, "{}", m.ty);
         let end = tween(&a, &b, Easing::ShakeY, 1.0, 6.0, 1.0);
         assert!(end.ty.abs() < 1e-3);
     }
