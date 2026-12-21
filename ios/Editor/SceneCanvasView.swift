@@ -262,6 +262,11 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var lastBoundsSize = CGSize.zero
+    /// Пока палец на холсте, не пересчитываем положение содержимого: перестройка
+    /// панели меняет размер холста, и без этого камера «прыгала» под пальцем.
+    private var gestureActive = false
+    /// Сдвиг центрирования, отложенный до конца жеста.
+    private var pendingRecenter = CGPoint.zero
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -275,9 +280,16 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
                 let dx = (size.width - lastBoundsSize.width) / 2
                 let dy = (size.height - lastBoundsSize.height) / 2
                 if abs(dx) > 0.5 || abs(dy) > 0.5 {
-                    viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: dx, y: dy))
-                    applyViewTransform()
-                    refreshOverlay()
+                    if gestureActive {
+                        // Под пальцем ничего не двигаем — иначе камера/сцена прыгает
+                        // в момент смены кадра или раскрытия панели.
+                        pendingRecenter.x += dx
+                        pendingRecenter.y += dy
+                    } else {
+                        viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: dx, y: dy))
+                        applyViewTransform()
+                        refreshOverlay()
+                    }
                 }
             }
             lastBoundsSize = size
@@ -303,6 +315,22 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         fitted = true
         applyViewTransform()
         reapply()
+    }
+
+    /// Начало жеста: до конца жеста не трогаем преобразование холста.
+    private func beginGesture() {
+        gestureActive = true
+    }
+
+    /// Конец жеста: применяем отложенное центрирование одним движением.
+    private func endGesture() {
+        gestureActive = false
+        let d = pendingRecenter
+        pendingRecenter = .zero
+        guard abs(d.x) > 0.5 || abs(d.y) > 0.5 else { return }
+        viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: d.x, y: d.y))
+        applyViewTransform()
+        refreshOverlay()
     }
 
     /// Прямоугольник всего, что нужно видеть в правке позы: кадр сцены плюс все точки скелетов
@@ -550,6 +578,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         if isPlaying { return }
         switch g.state {
         case .began:
+            beginGesture()
             lastPan = .zero
             drag = nil
             cameraEditing = false
@@ -596,6 +625,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
             drag = nil
             cameraEditing = false
             reapply()
+            endGesture()
         default:
             break
         }
@@ -605,6 +635,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         if isPlaying { return }
         switch g.state {
         case .began:
+            beginGesture()
             lastScale = 1
             if mode == .camera {
                 editor?.exec(["op": "begin_edit"])
@@ -628,6 +659,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
             if cameraEditing { delegate?.canvasDidEdit() }
             cameraEditing = false
             reapply()
+            endGesture()
         default:
             break
         }
@@ -637,6 +669,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         if isPlaying || mode != .camera { return }
         switch g.state {
         case .began:
+            beginGesture()
             lastRotation = 0
             editor?.exec(["op": "begin_edit"])
             cameraEditing = true
@@ -647,6 +680,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         case .ended, .cancelled, .failed:
             if cameraEditing { delegate?.canvasDidEdit() }
             cameraEditing = false
+            endGesture()
         default:
             break
         }

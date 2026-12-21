@@ -674,16 +674,20 @@ impl Session {
     pub fn render_edit(&mut self) -> Result<FrameRender, String> {
         let i = self.current.min(self.frame_count() - 1);
         let mut pf = key_frame(i, i, &self.ats.scene.frames[i])?;
-        self.prepare_frame(&mut pf);
+        self.prepare_frame(&mut pf, false);
         let (w, h) = (self.ats.scene.width as f32, self.ats.scene.height as f32);
         Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, true))
     }
 
     /// Общая подготовка кадра к отрисовке: привязка точек и авто-смена
     /// внутренних кадров предмета (пункты 3, 6, 9 списка).
-    fn prepare_frame(&mut self, pf: &mut PlayFrame) {
+    fn prepare_frame(&mut self, pf: &mut PlayFrame, auto_state: bool) {
         dc_engine::attach::resolve_slaves(pf);
-        self.advance_assets_state(pf);
+        if auto_state {
+            // Автосмена внутренних кадров предмета — только на воспроизведении:
+            // в редакторе картинка должна соответствовать `state` из файла.
+            self.advance_assets_state(pf);
+        }
     }
 
     /// Лимит кадров на одно внутреннее состояние предмета (0 — выключено).
@@ -813,7 +817,7 @@ impl Session {
         let t = self.timeline.as_ref().ok_or("нет таймлайна")?;
         let mut pf = t.frame(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?;
         let (w, h) = (t.width, t.height);
-        self.prepare_frame(&mut pf);
+        self.prepare_frame(&mut pf, true);
         Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, false))
     }
 
