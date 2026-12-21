@@ -27,13 +27,32 @@ jobs:
       - name: Собрать IPA без подписи
         working-directory: ios
         run: |
-          xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
-            -sdk iphoneos -configuration Release \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath build clean build
+          set -o pipefail
+          if ! xcodebuild -project CartoonStudio.xcodeproj -scheme CartoonStudio \
+              -sdk iphoneos -configuration Release \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+              -derivedDataPath build clean build > xcode.log 2>&1; then
+            echo "=== сборка упала, последние строки ==="
+            tail -40 xcode.log
+            exit 1
+          fi
+          APP=build/Build/Products/Release-iphoneos/CartoonStudio.app
+          BIN="$APP/CartoonStudio"
+          # .ipa должен содержать исполняемый файл: пустой .app — это не сборка.
+          test -f "$BIN" || { echo "нет исполняемого файла в .app"; ls -la "$APP"; exit 1; }
+          echo "::warning::бинарник $(stat -f%z "$BIN" 2>/dev/null) байт, $(lipo -info "$BIN" 2>/dev/null)"
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/CartoonStudio.app Payload/
+          cp -R "$APP" Payload/
           zip -qr CartoonStudio.ipa Payload
+
+      # Диагностика в аннотациях: логи прогона бывают недоступны, а аннотации видны через API.
+      - name: Ошибки в аннотации
+        if: failure()
+        working-directory: ios
+        run: |
+          cat xcode.log 2>/dev/null \
+            | grep -E "error(\[|:)|^error|BUILD FAILED|The following build commands failed" \
+            | head -25 | while IFS= read -r line; do echo "::error::$line"; done
       - name: Опубликовать IPA в Releases
         uses: softprops/action-gh-release@v2
         with:
