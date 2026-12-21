@@ -398,6 +398,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Пункт 1 списка: строка должна быть в файле сразу после записи, без
+    /// закрытия журнала — тогда при сбое приложения лог не теряется.
+    #[test]
+    fn every_line_is_flushed_to_disk_immediately() {
+        let dir = std::env::temp_dir().join("dc_log_test_flush");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("app.log");
+        let p = path.to_string_lossy().to_string();
+        let mut sink = FileSink::open(&p).unwrap();
+        sink.write_line("[INFO] flush: первая");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("первая"), "строки нет в файле до закрытия журнала: {text:?}");
+        sink.write_line("[INFO] flush: вторая");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("первая") && text.contains("вторая"), "{text:?}");
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn global_log_works() {
         info("test-global", "привет");

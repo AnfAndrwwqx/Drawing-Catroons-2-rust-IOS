@@ -199,8 +199,10 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         cameraClip.addSublayer(cameraContent)
         cameraContent.addSublayer(bgLayer)
         cameraContent.addSublayer(contentLayer)
-        // За краем кадра ничего не рисуем — иначе «камера» выглядит как обрезанная сцена.
-        cameraClip.masksToBounds = true
+        // Обрезка по кадру камеры включается только в предпросмотре («камера» и
+        // воспроизведение), см. `apply()`. В обычном редактировании сцена видна
+        // целиком — иначе край кадра выглядит как серая область без содержимого.
+        cameraClip.masksToBounds = false
 
         overlay.translatesAutoresizingMaskIntoConstraints = false
         addSubview(overlay)
@@ -381,6 +383,8 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
 
         let size = CGSize(width: f.width, height: f.height)
         let through = isPreviewing
+        // Пункт 13: в редакторе не обрезаем сцену по кадру камеры, в предпросмотре — обрезаем.
+        if cameraClip.masksToBounds != through { cameraClip.masksToBounds = through }
         cameraClip.bounds = CGRect(origin: .zero, size: size)
         cameraContent.bounds = CGRect(origin: .zero, size: size)
         cameraContent.setAffineTransform(through ? f.camera : .identity)

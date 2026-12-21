@@ -142,6 +142,10 @@ pub fn remove_number(name: &str) -> &str {
 pub struct PackInfo {
     pub name: String,
     pub human_name: String,
+    /// Автор из `meta.txt` (`mAuthor`). У паков из сообщества бывает пустым.
+    pub author: String,
+    /// Есть ли в паке `logo.png` (картинка пака для списка «Добавить»).
+    pub has_logo: bool,
     pub items: Vec<(String, String, String)>,
 }
 
@@ -181,9 +185,16 @@ impl Library {
             .map(|(name, p)| PackInfo {
                 name: name.clone(),
                 human_name: p.human_name().unwrap_or("").to_string(),
+                author: p.author().unwrap_or("").to_string(),
+                has_logo: p.logo().is_some(),
                 items: p.items.iter().map(|i| (i.sname.clone(), i.fullname.clone(), i.set.clone())).collect(),
             })
             .collect()
+    }
+
+    /// Байты `logo.png` пака — для списка «Добавить».
+    pub fn pack_logo(&self, name: &str) -> Option<Vec<u8>> {
+        self.packs.get(name)?.logo().map(|b| b.to_vec())
     }
 
     pub fn pack_info(&self, name: &str) -> Option<PackInfo> {

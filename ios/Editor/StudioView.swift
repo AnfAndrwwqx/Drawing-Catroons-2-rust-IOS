@@ -88,8 +88,10 @@ final class StudioStore: ObservableObject {
         return OpenScene(editor: editor, url: url)
     }
 
+    /// Импорт выбранных файлов. Паки сразу проверяются ядром (как в оригинале:
+    /// пак либо принят, либо отказ), поэтому счётчик в сообщении — настоящий.
     func importFiles(_ urls: [URL]) {
-        var scenes = 0, packs = 0, skipped = 0
+        var scenes = 0, packs = 0, skipped = 0, failed: [String] = []
         for u in urls {
             let ext = u.pathExtension.lowercased()
             let dir: URL
@@ -106,14 +108,28 @@ final class StudioStore: ObservableObject {
                     try FileManager.default.removeItem(at: dest)
                 }
                 try FileManager.default.copyItem(at: u, to: dest)
-                if ext == "ats" { scenes += 1 } else { packs += 1 }
+                if ext == "ats" {
+                    scenes += 1
+                } else if let data = try? Data(contentsOf: dest), let why = Editor.validatePack(data) {
+                    failed.append(u.lastPathComponent)
+                    devLog(2, "studio", "Пак «\(u.lastPathComponent)» не принят: \(why)")
+                    try? FileManager.default.removeItem(at: dest)
+                } else {
+                    packs += 1
+                }
             } catch {
                 skipped += 1
                 devLog(3, "studio", "Импорт «\(u.lastPathComponent)» не удался: \(error.localizedDescription)")
             }
         }
         refresh()
-        message = "Импортировано: сцен \(scenes), паков \(packs)" + (skipped > 0 ? ", пропущено \(skipped)" : "")
+        if packs > 0 {
+            message = "Пак добавлен (\(packs))" + (scenes > 0 ? ", сцен \(scenes)" : "")
+        } else if let bad = failed.first {
+            message = "Пак не добавлен: \(bad)"
+        } else {
+            message = "Импортировано: сцен \(scenes)" + (skipped > 0 ? ", пропущено \(skipped)" : "")
+        }
         devLog(1, "studio", message ?? "")
     }
 
@@ -163,6 +179,7 @@ struct StudioView: View {
     @StateObject private var store = StudioStore()
     @State private var opened: OpenScene?
     @State private var showPicker = false
+    @State private var toastText: String?
 
     var body: some View {
         NavigationStack {
@@ -195,16 +212,18 @@ struct StudioView: View {
                         for i in idx { store.delete(store.scenes[i]) }
                     }
                 }
-                Section("Паки (\(store.packs.count))") {
+                // Пункт 5: паки не идут отдельными пунктами меню — один пункт
+                // «Паки (N)» открывает список с логотипами, названиями и авторами.
+                Section {
                     if store.packs.isEmpty {
                         Text("Без паков нельзя добавлять юниты. Импортируйте .atp.")
                             .foregroundColor(.secondary)
-                    }
-                    ForEach(store.packs, id: \.self) { url in
-                        Text(url.deletingPathExtension().lastPathComponent)
-                    }
-                    .onDelete { idx in
-                        for i in idx { store.delete(store.packs[i]) }
+                    } else {
+                        NavigationLink {
+                            PackListView(packs: store.packs) { url in store.delete(url) }
+                        } label: {
+                            Label("Паки (\(store.packs.count))", systemImage: "shippingbox")
+                        }
                     }
                 }
             }
@@ -219,10 +238,119 @@ struct StudioView: View {
             EditorHost(scene: scene) { opened = nil }
                 .ignoresSafeArea()
         }
-        .alert("Студия", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
-            Button("Ок", role: .cancel) {}
-        } message: {
-            Text(store.message ?? "")
+        .overlay(alignment: .bottom) {
+            if let text = toastText {
+                Text(text)
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 22)
+                    .transition(.opacity)
+            }
+        }
+        .onChange(of: store.message) { _, _ in
+            // Короткий тост: показать и убрать, как в редакторе.
+            toastText = store.message
+            store.message = nil
+            guard toastText != nil else { return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                withAnimation(.easeOut(duration: 0.25)) { toastText = nil }
+            }
         }
     }
+}
+
+/// Список импортированных паков: логотип из `.atp`, название и автор мелким
+/// шрифтом (пункты 4–5). Пустой автор и отсутствующий логотип заменяются
+/// нейтральными подписями, а не пустым местом.
+struct PackListView: View {
+    let packs: [URL]
+    let onDelete: (URL) -> Void
+
+    private struct Row: Identifiable {
+        let id: URL
+        let info: PackInfo?
+        let logo: UIImage?
+    }
+
+    @State private var rows: [Row] = []
+
+    var body: some View {
+        List {
+            ForEach(rows) { row in
+                HStack(spacing: 12) {
+                    logoView(row.logo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title(row))
+                            .font(Palette.titleFont.swiftUIFont)
+                        Text(author(row))
+                            .font(Palette.captionFont.swiftUIFont)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if let n = row.info?.items.count {
+                        Text("\(n)")
+                            .font(Palette.captionFont.swiftUIFont)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .onDelete { idx in
+                for i in idx { onDelete(rows[i].id) }
+                rows.remove(atOffsets: idx)
+            }
+        }
+        .navigationTitle("Паки")
+        .task { load() }
+    }
+
+    private func title(_ row: Row) -> String {
+        let human = row.info?.human_name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return human.isEmpty ? row.id.deletingPathExtension().lastPathComponent : human
+    }
+
+    private func author(_ row: Row) -> String {
+        let a = row.info?.author?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return a.isEmpty ? "автор не указан" : a
+    }
+
+    @ViewBuilder private func logoView(_ image: UIImage?) -> some View {
+        if let image {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else {
+            Image(systemName: "shippingbox")
+                .font(.system(size: 20))
+                .frame(width: 40, height: 40)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    /// Читает метаданные паков через временный редактор ядра.
+    private func load() {
+        let probe = Editor(newScene: "список паков")
+        var loaded: [Row] = []
+        for url in packs {
+            guard let data = try? Data(contentsOf: url) else {
+                loaded.append(Row(id: url, info: nil, logo: nil))
+                continue
+            }
+            let packName = probe.addPack(data)
+            let info = probe.state?.packs.first { $0.name == packName }
+            let logo = packName.flatMap { probe.packLogo($0) }.flatMap(UIImage.init(data:))
+            loaded.append(Row(id: url, info: info, logo: logo))
+        }
+        rows = loaded
+    }
+}
+
+extension UIFont {
+    /// Мостик из UIKit-шрифтов палитры в SwiftUI (единый вид и размеры).
+    var swiftUIFont: Font { Font(self) }
 }

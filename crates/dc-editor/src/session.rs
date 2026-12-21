@@ -9,7 +9,7 @@ use dc_engine::camera::{tween as camera_tween, PictureMove};
 use dc_engine::easing::Easing;
 use dc_engine::state::UnitState;
 use dc_engine::tween::{span_curve, unit_inbetween, AutoTweenRange, Span};
-use dc_engine::timeline::{key_frame, LazyTimeline};
+use dc_engine::timeline::{key_frame, LazyTimeline, PlayFrame};
 use dc_formats::ati::Point;
 use dc_formats::ats::{read_ats, write_ats, Ats, Frame, Scene, Unit};
 use dc_formats::tweens::SpanKind;
@@ -21,6 +21,13 @@ const MAX_UNDO: usize = 100;
 /// Версия формата сцены, с которой приложение сохраняет новые сцены (самая новая в демо).
 const SCENE_VERSION_CODE: i64 = 376;
 pub const DEFAULT_INTERFRAMES: i64 = 24;
+/// Растяжение костей мышью выключено (пункт 7 списка): атрибут `stretchable`
+/// остаётся в файлах и учитывается при отрисовке, но редактор не меняет длину
+/// кости жестом. Поставить `true`, чтобы вернуть прежнее поведение.
+const STRETCH_ON_DRAG: bool = false;
+
+/// Атрибут сцены: сколько кадров держится одно внутреннее состояние предмета.
+const STATE_LIMIT_ATTR: &str = "auto_state_limit";
 
 #[derive(Clone)]
 struct Snapshot {
@@ -495,10 +502,11 @@ impl Session {
 
     pub fn drag_point(&mut self, unit: &str, id: i64, x: f64, y: f64) -> Result<bool, String> {
         let key = remove_number(unit).to_string();
-        let stretchable = self
-            .lib
-            .item_for(&key, &self.ats.files)
-            .map_or(false, |it| it.stretchable.contains(&id));
+        let stretchable = STRETCH_ON_DRAG
+            && self
+                .lib
+                .item_for(&key, &self.ats.files)
+                .map_or(false, |it| it.stretchable.contains(&id));
         let u = self.unit_mut(unit)?;
         let moved = kinematics::drag_point(&mut u.points, id, x, y, stretchable);
         if moved {
@@ -539,6 +547,53 @@ impl Session {
         u.alpha = alpha.max(0.0).min(1.0) as f64;
         self.changed();
         Ok(())
+    }
+
+    /// Та же прозрачность во всех кадрах сцены — только для этого юнита
+    /// (у копий `#N` имя своё). Возвращает число кадров, где юнит был найден.
+    pub fn set_alpha_all_frames(&mut self, name: &str, alpha: f32) -> Result<usize, String> {
+        let a = alpha.max(0.0).min(1.0) as f64;
+        self.push_undo();
+        let mut n = 0usize;
+        for f in self.ats.scene.frames.iter_mut() {
+            for u in f.units.iter_mut() {
+                if u.name == name {
+                    u.alpha = a;
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            self.undo.pop();
+            return Err(format!("юнита «{name}» нет ни в одном кадре"));
+        }
+        self.changed();
+        Ok(n)
+    }
+
+    /// PNG логотипа пака из `.atp` — для списка «Добавить» (пункт 4).
+    pub fn pack_logo(&self, pack: &str) -> Option<Vec<u8>> {
+        self.lib.pack_logo(pack)
+    }
+
+    /// Слои сцены в порядке отрисовки (снизу вверх) — для списка без выделения.
+    pub fn layer_list(&self, selected: Option<&str>) -> Value {
+        let f = &self.ats.scene.frames[self.current.min(self.frame_count() - 1)];
+        let mut units: Vec<&Unit> = f.units.iter().collect();
+        units.sort_by_key(|u| u.arrange);
+        json!(
+            units
+                .iter()
+                .enumerate()
+                .map(|(i, u)| json!({
+                    "index": i,
+                    "name": u.name,
+                    "arrange": u.arrange,
+                    "alpha": u.alpha,
+                    "selected": selected == Some(u.name.as_str()),
+                }))
+                .collect::<Vec<_>>()
+        )
     }
 
     /// Двигает юнит по слоям: `delta` > 0 — выше.
@@ -618,9 +673,63 @@ impl Session {
     /// Текущий ключевой кадр в редакторе.
     pub fn render_edit(&mut self) -> Result<FrameRender, String> {
         let i = self.current.min(self.frame_count() - 1);
-        let pf = key_frame(i, i, &self.ats.scene.frames[i])?;
+        let mut pf = key_frame(i, i, &self.ats.scene.frames[i])?;
+        self.prepare_frame(&mut pf);
         let (w, h) = (self.ats.scene.width as f32, self.ats.scene.height as f32);
         Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, true))
+    }
+
+    /// Общая подготовка кадра к отрисовке: привязка точек и авто-смена
+    /// внутренних кадров предмета (пункты 3, 6, 9 списка).
+    fn prepare_frame(&mut self, pf: &mut PlayFrame) {
+        dc_engine::attach::resolve_slaves(pf);
+        self.advance_assets_state(pf);
+    }
+
+    /// Лимит кадров на одно внутреннее состояние предмета (0 — выключено).
+    /// Хранится атрибутом сцены `auto_state_limit`, поэтому переживает сохранение.
+    pub fn assets_state_limit(&self) -> i64 {
+        self.ats
+            .scene
+            .attrs
+            .get(STATE_LIMIT_ATTR)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 20)
+    }
+
+    pub fn set_assets_state_limit(&mut self, limit: i64) -> Result<(), String> {
+        let v = limit.clamp(0, 20);
+        if v == 0 {
+            self.ats.scene.attrs.remove(STATE_LIMIT_ATTR);
+        } else {
+            self.ats.scene.attrs.insert(STATE_LIMIT_ATTR.to_string(), v.to_string());
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Переключает внутреннее состояние картинок у юнитов: каждые `limit`
+    /// кадров воспроизведения — следующее по порядку `state` (без пинг-понга).
+    fn advance_assets_state(&mut self, pf: &mut PlayFrame) {
+        let limit = self.assets_state_limit();
+        if limit <= 0 || pf.index == 0 {
+            return;
+        }
+        let step = (pf.index as i64 / limit) as usize;
+        if step == 0 {
+            return;
+        }
+        for u in pf.units.iter_mut() {
+            let Some(item) = self.lib.item_for(&u.name, &self.ats.files) else { continue };
+            let states = item.states();
+            if states.len() < 2 {
+                continue;
+            }
+            let cur = u.state.assets_state;
+            let idx = states.iter().position(|s| *s == cur).unwrap_or(0);
+            u.state.assets_state = states[(idx + step) % states.len()];
+        }
     }
 
     fn ensure_timeline(&mut self) -> Result<(), String> {
@@ -702,8 +811,9 @@ impl Session {
     pub fn render_playback(&mut self, i: usize) -> Result<FrameRender, String> {
         self.ensure_timeline()?;
         let t = self.timeline.as_ref().ok_or("нет таймлайна")?;
-        let pf = t.frame(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?;
+        let mut pf = t.frame(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?;
         let (w, h) = (t.width, t.height);
+        self.prepare_frame(&mut pf);
         Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, false))
     }
 
@@ -757,6 +867,8 @@ impl Session {
                 json!({
                     "name": p.name,
                     "human_name": p.human_name,
+                    "author": p.author,
+                    "has_logo": p.has_logo,
                     "items": p.items.iter().map(|(s, full, set)| json!({"sname": s, "fullname": full, "set": set})).collect::<Vec<_>>()
                 })
             })
@@ -771,6 +883,7 @@ impl Session {
             "current": i,
             "units": units,
             "packs": packs,
+            "state_limit": self.assets_state_limit(),
             "camera": [cam.scale, cam.rotate, cam.tx, cam.ty],
             "can_undo": self.can_undo(),
             "can_redo": self.can_redo(),
@@ -810,6 +923,84 @@ mod tests {
         let mut s = Session::new_scene(480.0, 320.0, "t");
         s.ats.scene.frames[0].units.push(arm_unit("p:arm"));
         s
+    }
+
+    /// Юнит из двух точек: базовая и ведомая (`attachable`/`attached`).
+    fn slave_unit(name: &str, master: &str, x: f64, y: f64) -> SUnit {
+        let mut base = BTreeMap::new();
+        base.insert("base".to_string(), "true".to_string());
+        let mut slave = BTreeMap::new();
+        slave.insert("attachable".to_string(), "slave".to_string());
+        slave.insert("attached".to_string(), format!("{master}&2"));
+        SUnit {
+            name: name.into(),
+            kind: Some("unit".into()),
+            flipped: false,
+            arrange: 2,
+            scale: 1.0,
+            alpha: 1.0,
+            state: Some(0),
+            points: vec![
+                Point { id: 1, x, y, parent: None, attrs: base },
+                Point { id: 5, x: x + 5.0, y, parent: Some(1), attrs: slave },
+            ],
+            attrs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn slave_point_attrs_survive_save_and_reopen() {
+        let mut s = Session::new_scene(480.0, 320.0, "крепление");
+        s.ats.scene.frames[0].units.push(arm_unit("p:arm"));
+        s.ats.scene.frames[0].units.push(slave_unit("p:hand#1", "p:arm", 300.0, 200.0));
+        let bytes = s.save().unwrap();
+        let back = Session::open(&bytes, "x").unwrap();
+        let u = back.ats.scene.frames[0].units.iter().find(|u| u.name == "p:hand#1").unwrap();
+        let p = u.points.iter().find(|p| p.id == 5).unwrap();
+        assert_eq!(p.attrs.get("attachable").map(|s| s.as_str()), Some("slave"));
+        assert_eq!(p.attrs.get("attached").map(|s| s.as_str()), Some("p:arm&2"));
+    }
+
+    #[test]
+    fn state_limit_lives_in_scene_attrs_and_survives_save() {
+        let mut s = session_with_unit();
+        assert_eq!(s.assets_state_limit(), 0);
+        s.set_assets_state_limit(40).unwrap();
+        assert_eq!(s.assets_state_limit(), 20, "лимит ограничен 20 кадрами");
+        s.set_assets_state_limit(5).unwrap();
+        let bytes = s.save().unwrap();
+        let back = Session::open(&bytes, "x").unwrap();
+        assert_eq!(back.assets_state_limit(), 5);
+        assert_eq!(back.ats.scene.attrs.get("auto_state_limit").map(|v| v.as_str()), Some("5"));
+    }
+
+    #[test]
+    fn alpha_all_frames_changes_only_that_unit_in_every_frame() {
+        let mut s = session_with_unit();
+        s.add_frame();
+        s.ats.scene.frames[1].units.push(arm_unit("p:leg"));
+        let n = s.set_alpha_all_frames("p:arm", 0.25).unwrap();
+        assert_eq!(n, 2, "юнит есть в двух ключевых кадрах");
+        for f in &s.ats.scene.frames {
+            let arm = f.units.iter().find(|u| u.name == "p:arm").unwrap();
+            assert!((arm.alpha - 0.25).abs() < 1e-6);
+            if let Some(leg) = f.units.iter().find(|u| u.name == "p:leg") {
+                assert!((leg.alpha - 1.0).abs() < 1e-6, "другие юниты не тронуты");
+            }
+        }
+        assert!(s.set_alpha_all_frames("p:none", 0.5).is_err());
+    }
+
+    #[test]
+    fn layer_list_is_in_draw_order() {
+        let mut s = session_with_unit();
+        let mut top = arm_unit("p:top");
+        top.arrange = 5;
+        s.ats.scene.frames[0].units.push(top);
+        let layers = s.layer_list(Some("p:top"));
+        assert_eq!(layers[0]["name"], "p:arm");
+        assert_eq!(layers[1]["name"], "p:top");
+        assert_eq!(layers[1]["selected"], true);
     }
 
     #[test]
