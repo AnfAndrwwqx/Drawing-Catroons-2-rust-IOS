@@ -56,6 +56,7 @@ struct TweenSheet: View {
     @State private var length: Int = 4
     @State private var kind = "unit"
     @State private var message: String?
+    @State private var bakeCount = 3
 
     private var selectedCurve: Curve? {
         curves.first { $0.id == easingName }
@@ -64,6 +65,14 @@ struct TweenSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Промежуточные кадры") {
+                    Stepper("Вставить кадров: \(bakeCount)", value: $bakeCount, in: 1...12)
+                    Button("Создать кадры между текущим и следующим") { bake() }
+                    Text("Позы считаются по кривой: 1 кадр — 50 %, 2 — 33 % и 66 %, 3 — 25 %, 50 %, 75 %. Исходные кадры не меняются.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+
                 Section("Новый твин") {
                     Picker("Что анимируем", selection: $kind) {
                         Text("Предмет").tag("unit")
@@ -187,6 +196,14 @@ struct TweenSheet: View {
                             frequency: (item["frequency"] as? NSNumber)?.doubleValue ?? 0)
             }
         }
+    }
+
+    /// Вставляет настоящие промежуточные кадры между текущим и следующим.
+    private func bake() {
+        let r = editor.execExtra(["op": "insert_inbetweens", "count": bakeCount])
+        message = r.ok ? nil : (r.error ?? "не получилось вставить кадры")
+        onChanged()
+        reload()
     }
 
     private func create() {

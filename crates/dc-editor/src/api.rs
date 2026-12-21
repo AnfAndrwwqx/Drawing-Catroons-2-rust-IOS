@@ -100,6 +100,10 @@ pub fn exec(s: &mut Session, cmd: &str) -> String {
                 let len = s.playback_len()?;
                 extra = json!({"length": len});
             }
+            "insert_inbetweens" => {
+                let count = s.insert_inbetweens(i64_arg(&c, "count")?.clamp(1, 24) as usize)?;
+                extra = json!({"inserted": count, "frame": s.current});
+            }
             "tween_list" => {
                 extra = s.tween_list();
             }

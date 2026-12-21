@@ -5,10 +5,10 @@ use crate::intern::Interners;
 use crate::kinematics;
 use crate::library::{remove_number, Library};
 use crate::render::{picture_move_matrix, render_frame, FrameRender};
-use dc_engine::camera::PictureMove;
+use dc_engine::camera::{tween as camera_tween, PictureMove};
 use dc_engine::easing::Easing;
 use dc_engine::state::UnitState;
-use dc_engine::tween::{AutoTweenRange, Span};
+use dc_engine::tween::{span_curve, unit_inbetween, AutoTweenRange, Span};
 use dc_engine::timeline::{key_frame, LazyTimeline};
 use dc_formats::ati::Point;
 use dc_formats::ats::{read_ats, write_ats, Ats, Frame, Scene, Unit};
@@ -220,6 +220,72 @@ impl Session {
         self.current += 1;
         self.renumber();
         self.changed();
+    }
+
+    /// Вставляет `count` настоящих промежуточных кадров между текущим и следующим кадром.
+    ///
+    /// Позы считает движок (с учётом авто-твинов), исходные кадры не меняются, движение
+    /// раскладывается равномерно: при трёх кадрах это 25%, 50% и 75% пути.
+    pub fn insert_inbetweens(&mut self, count: usize) -> Result<usize, String> {
+        if count == 0 || count > 24 {
+            return Err("промежуточных кадров — от 1 до 24".into());
+        }
+        let i = self.current.min(self.frame_count().saturating_sub(1));
+        if i + 1 >= self.frame_count() {
+            return Err("промежуточные вставляются между текущим и следующим кадром — следующего нет".into());
+        }
+        let tweens = crate::tweens::manager_from_ats(&self.ats);
+        let a = key_frame(i, i, &self.ats.scene.frames[i])?;
+        let b = key_frame(i + 1, i + 1, &self.ats.scene.frames[i + 1])?;
+        let step = (count + 1) as f32;
+        let mut made: Vec<Frame> = Vec::with_capacity(count);
+        for k in 1..=count {
+            let t = k as f32 / step;
+            let mut frame = self.ats.scene.frames[i].clone();
+            frame.id = i as i64;
+            frame.units.clear();
+            for ua in &a.units {
+                let Some(ub) = b.units.iter().find(|u| u.name == ua.name) else {
+                    continue;
+                };
+                let state = match unit_inbetween(&tweens, &ua.name, i, &ua.state, &ub.state, t) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        dc_log::warn(SRC, format!("кадр {i}→{}: юнит «{}» не интерполирован: {e}", i + 1, ua.name));
+                        ua.state.clone()
+                    }
+                };
+                let Some(mut unit) = self.ats.scene.frames[i].units.iter().find(|u| u.name == ua.name).cloned() else {
+                    continue;
+                };
+                state.apply_to_unit(&mut unit)?;
+                unit.scale = state.scale as f64;
+                unit.alpha = state.alpha as f64;
+                unit.flipped = state.flipped;
+                unit.arrange = state.arrange;
+                unit.state = Some(state.assets_state);
+                frame.units.push(unit);
+            }
+            let (easing, strength, frequency, local) = span_curve(tweens.camera_span(i, i + 1), i, t);
+            let camera = camera_tween(&a.camera, &b.camera, easing, strength, frequency, local);
+            frame.camera = Some([camera.scale as f64, camera.rotate as f64, camera.tx as f64, camera.ty as f64]);
+            if a.bg_name == b.bg_name {
+                let (be, bs, bf, bt) = span_curve(tweens.background_span(i, i + 1), i, t);
+                let bg = camera_tween(&a.background, &b.background, be, bs, bf, bt);
+                frame.bg = Some([bg.scale as f64, bg.rotate as f64, bg.tx as f64, bg.ty as f64]);
+            }
+            made.push(frame);
+        }
+        self.push_undo();
+        for (n, frame) in made.into_iter().enumerate() {
+            self.ats.scene.frames.insert(i + 1 + n, frame);
+        }
+        self.renumber();
+        crate::tweens::shift_after_insert(&mut self.ats, i, count);
+        self.current = i + 1;
+        self.changed();
+        dc_log::info(SRC, format!("вставлено промежуточных кадров: {count} между {i} и {}", i + 1));
+        Ok(count)
     }
 
     pub fn delete_frame(&mut self) -> Result<(), String> {
@@ -922,6 +988,38 @@ mod tests {
         s.tween_remove("camera", None, 2, 3).unwrap();
         assert!(!s.ats.files.contains_key("camera_tweens_v1.txt"));
         assert!(s.tween_remove("camera", None, 2, 3).is_err());
+    }
+
+    #[test]
+    fn insert_inbetweens_bakes_real_frames_between_keys() {
+        let mut s = Session::new_scene(480.0, 320.0, "t");
+        s.ats.scene.frames[0].units.push(arm_unit("p:arm"));
+        s.add_frame();
+        s.drag_point("p:arm", 1, 300.0, 100.0).unwrap();
+        s.select_frame(0).unwrap();
+        let before = s.frame_count();
+        assert_eq!(s.insert_inbetweens(3).unwrap(), 3);
+        assert_eq!(s.frame_count(), before + 3);
+        // исходные кадры не изменились
+        assert!((s.ats.scene.frames[0].units[0].points[0].x - 100.0).abs() < 1e-6);
+        assert!((s.ats.scene.frames[4].units[0].points[0].x - 300.0).abs() < 1e-6);
+        // движение разложено равномерно: 25, 50 и 75 % пути
+        let xs: Vec<f64> = (1..=3).map(|k| s.ats.scene.frames[k].units[0].points[0].x).collect();
+        for (got, want) in xs.iter().zip([150.0, 200.0, 250.0]) {
+            assert!((got - want).abs() < 1e-3, "{xs:?}");
+        }
+        assert_eq!(s.current, 1);
+        assert!(s.undo());
+        assert_eq!(s.frame_count(), before);
+    }
+
+    #[test]
+    fn insert_inbetweens_needs_a_next_frame_and_a_sane_count() {
+        let mut s = session_with_unit();
+        assert!(s.insert_inbetweens(2).is_err());
+        s.add_frame();
+        assert!(s.insert_inbetweens(0).is_err());
+        assert!(s.insert_inbetweens(25).is_err());
     }
 
     #[test]
