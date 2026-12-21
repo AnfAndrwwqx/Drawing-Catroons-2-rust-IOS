@@ -6,12 +6,206 @@
 //! открытие сцены: пропускаем и пишем в дев-лог.
 
 use dc_engine::camera::DEFAULT_SHAKE_FREQUENCY;
-use dc_engine::easing::Easing;
+use dc_engine::easing::{sample, Easing};
 use dc_engine::tween::{AutoTweenRange, Span, TweenManager};
 use dc_formats::ats::Ats;
 use dc_formats::tweens::{self, PersistedSpan, SpanKind};
+use serde_json::{json, Value};
 
 const SRC: &str = "tweens";
+
+/// Вид диапазона по имени из команды.
+pub fn kind_from_name(name: &str) -> Result<SpanKind, String> {
+    match name {
+        "unit" => Ok(SpanKind::Unit),
+        "camera" => Ok(SpanKind::Camera),
+        "background" => Ok(SpanKind::Background),
+        other => Err(format!("неизвестный вид диапазона «{other}»")),
+    }
+}
+
+/// Имя вида диапазона для команд и экрана TWEEN.
+pub fn kind_name(kind: SpanKind) -> &'static str {
+    match kind {
+        SpanKind::Unit => "unit",
+        SpanKind::Camera => "camera",
+        SpanKind::Background => "background",
+    }
+}
+
+/// Подпись кривой для экрана TWEEN.
+pub fn easing_title(easing: Easing) -> &'static str {
+    match easing {
+        Easing::No => "Линейно",
+        Easing::BounceOut => "Отскок в конце",
+        Easing::BounceIn => "Отскок в начале",
+        Easing::InOutExpo => "Резкий старт и финиш",
+        Easing::InOutBack => "С оттяжкой",
+        Easing::InQuint => "Медленный старт",
+        Easing::OutQuint => "Медленный финиш",
+        Easing::ShakeX => "Тряска по X",
+        Easing::ShakeY => "Тряска по Y",
+        Easing::CartwheelCw => "Колесо по часовой",
+        Easing::CartwheelCcw => "Колесо против часовой",
+    }
+}
+
+/// Что означает поле частоты у кривой: `None` — не используется.
+fn easing_parameter(easing: Easing) -> Option<&'static str> {
+    match easing {
+        Easing::ShakeX | Easing::ShakeY => Some("частота"),
+        Easing::CartwheelCw | Easing::CartwheelCcw => Some("обороты"),
+        _ => None,
+    }
+}
+
+const CURVE_POINTS: usize = 16;
+
+/// Все кривые для экрана TWEEN: имя, подпись, значение поля частоты и точки кривой
+/// (17 значений от 0 до 1 при силе 1) — чтобы Swift мог нарисовать график, не повторяя формулы.
+pub fn easing_catalog() -> Value {
+    let items: Vec<Value> = Easing::ALL
+        .iter()
+        .map(|e| {
+            let curve: Vec<f32> =
+                (0..=CURVE_POINTS).map(|i| sample(*e, i as f32 / CURVE_POINTS as f32, 1.0)).collect();
+            json!({
+                "name": e.name(),
+                "title": easing_title(*e),
+                "parameter": easing_parameter(*e),
+                "curve": curve,
+            })
+        })
+        .collect();
+    json!({"easings": items})
+}
+
+fn span_json(kind: SpanKind, unit: Option<&str>, span: &Span) -> Value {
+    json!({
+        "kind": kind_name(kind),
+        "unit": unit,
+        "from": span.from,
+        "to": span.to,
+        "easing": span.easing.name(),
+        "title": easing_title(span.easing),
+        "strength": span.strength,
+        "frequency": span.frequency,
+    })
+}
+
+/// Список диапазонов сцены для экрана TWEEN.
+pub fn list_json(manager: &TweenManager) -> Value {
+    let mut items = Vec::new();
+    for unit in manager.units() {
+        for range in manager.unit_ranges(unit) {
+            items.push(span_json(SpanKind::Unit, Some(unit.as_str()), &range.span));
+        }
+    }
+    for span in manager.camera_spans() {
+        items.push(span_json(SpanKind::Camera, None, span));
+    }
+    for span in manager.background_spans() {
+        items.push(span_json(SpanKind::Background, None, span));
+    }
+    items.sort_by(|a, b| {
+        let key = |v: &Value| {
+            (
+                v["from"].as_u64().unwrap_or(0),
+                v["kind"].as_str().unwrap_or("").to_string(),
+                v["unit"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    json!({"tweens": items})
+}
+
+/// Тот же менеджер, но без одного диапазона (для `tween_remove`).
+pub fn manager_without(
+    manager: &TweenManager,
+    kind: SpanKind,
+    unit: Option<&str>,
+    from: usize,
+    to: usize,
+) -> TweenManager {
+    let mut out = TweenManager::new();
+    match kind {
+        SpanKind::Unit => {
+            for name in manager.units() {
+                for range in manager.unit_ranges(name) {
+                    if Some(name.as_str()) == unit && range.span.from == from && range.span.to == to {
+                        continue;
+                    }
+                    let _ = out.register_unit(AutoTweenRange::new(name, range.span));
+                }
+            }
+        }
+        SpanKind::Camera => {
+            for span in manager.camera_spans() {
+                if span.from == from && span.to == to {
+                    continue;
+                }
+                let _ = out.register_camera(*span);
+            }
+        }
+        SpanKind::Background => {
+            for span in manager.background_spans() {
+                if span.from == from && span.to == to {
+                    continue;
+                }
+                let _ = out.register_background(*span);
+            }
+        }
+    }
+    out
+}
+
+fn persisted(kind: SpanKind, unit: Option<&str>, span: &Span) -> PersistedSpan {
+    let mut p = PersistedSpan::new(span.from as i64, span.to as i64)
+        .with_easing(span.easing.name(), span.strength as f64);
+    if let Some(unit) = unit {
+        p = p.for_unit(unit);
+    }
+    if easing_parameter(span.easing).is_some() {
+        p = p.with_frequency(span.frequency as f64);
+    }
+    p.owner(kind.owner_type())
+}
+
+/// Записывает диапазоны данного вида в побочный файл сцены (пустой список удаляет файл).
+pub fn save_kind(ats: &mut Ats, manager: &TweenManager, kind: SpanKind) {
+    let mut spans: Vec<PersistedSpan> = Vec::new();
+    match kind {
+        SpanKind::Unit => {
+            for unit in manager.units() {
+                for range in manager.unit_ranges(unit) {
+                    spans.push(persisted(kind, Some(unit.as_str()), &range.span));
+                }
+            }
+        }
+        SpanKind::Camera => {
+            for span in manager.camera_spans() {
+                spans.push(persisted(kind, None, span));
+            }
+        }
+        SpanKind::Background => {
+            for span in manager.background_spans() {
+                spans.push(persisted(kind, None, span));
+            }
+        }
+    }
+    let name = kind.file_name().to_string();
+    if spans.is_empty() {
+        ats.files.remove(&name);
+        ats.order.retain(|n| n != &name);
+        return;
+    }
+    let text = tweens::write_spans(&spans);
+    ats.files.insert(name.clone(), text.into_bytes());
+    if !ats.order.iter().any(|n| n == &name) {
+        ats.order.push(name);
+    }
+}
 
 /// Все диапазоны сцены. Пустой менеджер — обычная линейная интерполяция.
 pub fn manager_from_ats(ats: &Ats) -> TweenManager {

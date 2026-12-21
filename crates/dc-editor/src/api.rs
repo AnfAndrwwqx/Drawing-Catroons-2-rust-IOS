@@ -100,6 +100,32 @@ pub fn exec(s: &mut Session, cmd: &str) -> String {
                 let len = s.playback_len()?;
                 extra = json!({"length": len});
             }
+            "tween_list" => {
+                extra = s.tween_list();
+            }
+            "easing_list" => {
+                extra = crate::tweens::easing_catalog();
+            }
+            "tween_set" => {
+                let kind = str_arg(&c, "kind")?;
+                let unit = c.get("unit").and_then(|v| v.as_str());
+                s.tween_set(
+                    kind,
+                    unit,
+                    i64_arg(&c, "from")?.max(0) as usize,
+                    i64_arg(&c, "to")?.max(0) as usize,
+                    str_arg(&c, "easing")?,
+                    c.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32,
+                    c.get("frequency").and_then(|v| v.as_f64()).map(|f| f as f32),
+                )?;
+                extra = s.tween_list();
+            }
+            "tween_remove" => {
+                let kind = str_arg(&c, "kind")?;
+                let unit = c.get("unit").and_then(|v| v.as_str());
+                s.tween_remove(kind, unit, i64_arg(&c, "from")?.max(0) as usize, i64_arg(&c, "to")?.max(0) as usize)?;
+                extra = s.tween_list();
+            }
             "playback_key" => {
                 let k = s.playback_key_index(i64_arg(&c, "index")?.max(0) as usize)?;
                 extra = json!({"key": k});

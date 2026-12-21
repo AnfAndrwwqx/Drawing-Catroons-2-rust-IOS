@@ -6,10 +6,13 @@ use crate::kinematics;
 use crate::library::{remove_number, Library};
 use crate::render::{picture_move_matrix, render_frame, FrameRender};
 use dc_engine::camera::PictureMove;
+use dc_engine::easing::Easing;
 use dc_engine::state::UnitState;
+use dc_engine::tween::{AutoTweenRange, Span};
 use dc_engine::timeline::{key_frame, LazyTimeline};
 use dc_formats::ati::Point;
 use dc_formats::ats::{read_ats, write_ats, Ats, Frame, Scene, Unit};
+use dc_formats::tweens::SpanKind;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -562,6 +565,68 @@ impl Session {
         Ok(())
     }
 
+    // ----- авто-твины -----
+
+    /// Диапазоны авто-твинов сцены — для экрана TWEEN.
+    pub fn tween_list(&self) -> Value {
+        crate::tweens::list_json(&crate::tweens::manager_from_ats(&self.ats))
+    }
+
+    /// Создаёт диапазон авто-твина и сразу сохраняет его в побочный файл сцены.
+    pub fn tween_set(
+        &mut self,
+        kind: &str,
+        unit: Option<&str>,
+        from: usize,
+        to: usize,
+        easing: &str,
+        strength: f32,
+        frequency: Option<f32>,
+    ) -> Result<(), String> {
+        let kind = crate::tweens::kind_from_name(kind)?;
+        let curve = Easing::from_name(easing).ok_or_else(|| format!("кривая «{easing}» неизвестна"))?;
+        if to <= from {
+            return Err(format!("конец диапазона {to} должен быть правее начала {from}"));
+        }
+        let frames = self.frame_count();
+        if to >= frames {
+            return Err(format!("кадр {to} за пределами сцены: всего кадров {frames}"));
+        }
+        let mut span = Span::new(from, to).with_easing(curve, strength.clamp(0.0, 1.0));
+        if let Some(f) = frequency {
+            span = span.with_frequency(f);
+        }
+        let mut manager = crate::tweens::manager_from_ats(&self.ats);
+        match kind {
+            SpanKind::Unit => {
+                let unit = unit.ok_or("для диапазона юнита нужно имя юнита")?;
+                manager.register_unit(AutoTweenRange::new(unit, span))?;
+            }
+            SpanKind::Camera => manager.register_camera(span)?,
+            SpanKind::Background => manager.register_background(span)?,
+        }
+        crate::tweens::save_kind(&mut self.ats, &manager, kind);
+        dc_log::info(
+            SRC,
+            format!("авто-твин: {} {from}..{to} {easing} ({strength:.2})", crate::tweens::kind_name(kind)),
+        );
+        self.changed();
+        Ok(())
+    }
+
+    /// Удаляет диапазон авто-твина (и его запись в файле сцены).
+    pub fn tween_remove(&mut self, kind: &str, unit: Option<&str>, from: usize, to: usize) -> Result<(), String> {
+        let kind = crate::tweens::kind_from_name(kind)?;
+        let manager = crate::tweens::manager_from_ats(&self.ats);
+        let rest = crate::tweens::manager_without(&manager, kind, unit, from, to);
+        if rest.len() == manager.len() {
+            return Err(format!("диапазона {from}..{to} нет"));
+        }
+        crate::tweens::save_kind(&mut self.ats, &rest, kind);
+        self.changed();
+        Ok(())
+    }
+
     pub fn playback_len(&mut self) -> Result<usize, String> {
         self.ensure_timeline()?;
         Ok(self.timeline.as_ref().map_or(0, |t| t.len()))
@@ -806,6 +871,57 @@ mod tests {
         assert_eq!(st["units"][0]["name"], "p:arm");
         assert_eq!(st["can_undo"], true);
         assert_eq!(st["can_redo"], false);
+    }
+
+    #[test]
+    fn tween_set_writes_the_sidecar_and_shows_up_in_the_list() {
+        let mut s = Session::new_scene(480.0, 320.0, "t");
+        s.ats.scene.frames[0].units.push(arm_unit("p:arm"));
+        s.add_frame();
+        s.drag_point("p:arm", 1, 300.0, 100.0).unwrap();
+        s.tween_set("unit", Some("p:arm"), 0, 1, "IN_QUINT", 1.0, None).unwrap();
+        assert!(s.ats.files.contains_key("unit_tweens_v1.txt"));
+        assert!(s.ats.order.iter().any(|n| n == "unit_tweens_v1.txt"));
+        let list = s.tween_list();
+        assert_eq!(list["tweens"].as_array().unwrap().len(), 1);
+        assert_eq!(list["tweens"][0]["easing"], "IN_QUINT");
+        assert_eq!(list["tweens"][0]["kind"], "unit");
+        assert_eq!(list["tweens"][0]["unit"], "p:arm");
+        // диапазоны переживают сохранение и открытие сцены
+        let bytes = s.save().unwrap();
+        let again = Session::open(&bytes, "copy").unwrap();
+        let loaded = crate::tweens::manager_from_ats(&again.ats);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.find_range_for_span("p:arm", 0, 1).is_some());
+    }
+
+    #[test]
+    fn tween_set_rejects_junk_and_keeps_the_scene_intact() {
+        let mut s = session_with_unit();
+        assert!(s.tween_set("unit", Some("p:arm"), 0, 0, "NO", 0.5, None).is_err());
+        assert!(s.tween_set("unit", Some("p:arm"), 0, 9, "NO", 0.5, None).is_err());
+        assert!(s.tween_set("unit", Some("p:arm"), 0, 1, "НЕТ_ТАКОЙ", 0.5, None).is_err());
+        assert!(s.tween_set("unit", None, 0, 1, "NO", 0.5, None).is_err());
+        assert!(s.tween_set("звёзды", None, 0, 1, "NO", 0.5, None).is_err());
+        assert!(!s.ats.files.contains_key("unit_tweens_v1.txt"));
+        assert!(!s.ats.files.contains_key("camera_tweens_v1.txt"));
+        assert!(s.tween_list()["tweens"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn overlapping_ranges_are_refused_and_remove_cleans_the_file() {
+        let mut s = Session::new_scene(480.0, 320.0, "t");
+        for _ in 0..3 {
+            s.add_frame();
+        }
+        s.tween_set("camera", None, 0, 2, "IN_OUT_EXPO", 1.0, None).unwrap();
+        assert!(s.tween_set("camera", None, 1, 3, "NO", 0.5, None).is_err());
+        s.tween_set("camera", None, 2, 3, "SHAKE_Y", 0.8, Some(12.0)).unwrap();
+        assert_eq!(s.tween_list()["tweens"].as_array().unwrap().len(), 2);
+        s.tween_remove("camera", None, 0, 2).unwrap();
+        s.tween_remove("camera", None, 2, 3).unwrap();
+        assert!(!s.ats.files.contains_key("camera_tweens_v1.txt"));
+        assert!(s.tween_remove("camera", None, 2, 3).is_err());
     }
 
     #[test]

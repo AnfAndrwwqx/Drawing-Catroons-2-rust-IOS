@@ -302,7 +302,7 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             addPanelButton("КАДРЫ ПРЕДМЕТА", "props_state", #selector(statesTapped), enabled: hasUnit)
             addPanelButton("ИНФО", "props_hint", #selector(infoTapped), enabled: hasUnit)
             addPanelButton("УДАЛИТЬ", "props_delete", #selector(delUnitTapped), enabled: hasUnit)
-            addPanelButton("TWEEN", "props_tween", #selector(soonTapped), enabled: true)
+            addPanelButton("TWEEN", "props_tween", #selector(tweenTapped), enabled: true)
             addPanelButton("ВЫДЕЛИТЬ", "props_lock_others", #selector(soonTapped), enabled: true)
             addPanelButton("ЕЩЁ", "props_numbers", #selector(moreTapped), enabled: true)
         case .frame:
@@ -389,6 +389,18 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     }
     @objc private func pasteFrameTapped() { run(["op": "paste_frame"]) }
     @objc private func soonTapped() { toast("Эта функция появится позже") }
+
+    /// Экран авто-твинов: диапазоны кадров со своей кривой, тряской и «колесом».
+    @objc private func tweenTapped() {
+        let sheet = TweenSheet(editor: editor,
+                               currentFrame: editor.state?.current ?? 0,
+                               selectedUnit: canvas.selectedUnit) { [weak self] in
+            self?.refreshUI()
+        }
+        let host = UIHostingController(rootView: sheet)
+        host.modalPresentationStyle = .formSheet
+        present(host, animated: true)
+    }
     @objc private func flipTapped() { withUnit { run(["op": "flip_unit", "name": $0]) } }
     @objc private func layerUpTapped() { withUnit { run(["op": "arrange_unit", "name": $0, "delta": 1]) } }
     @objc private func layerDownTapped() { withUnit { run(["op": "arrange_unit", "name": $0, "delta": -1]) } }
