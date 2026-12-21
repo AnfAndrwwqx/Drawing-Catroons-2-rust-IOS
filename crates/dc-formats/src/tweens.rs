@@ -62,6 +62,12 @@ impl PersistedSpan {
         self
     }
 
+    /// Кто владелец диапазона: `UNIT`, `CAMERA`, `BACKGROUND`.
+    pub fn owner(mut self, owner: &str) -> PersistedSpan {
+        self.owner_type = Some(owner.to_string());
+        self
+    }
+
     pub fn with_frequency(mut self, frequency: f64) -> PersistedSpan {
         self.shake_frequency = Some(frequency);
         self

@@ -36,6 +36,38 @@ impl Easing {
         })
     }
 
+    /// Имя кривой как в файлах сцены (`BOUNCE_OUT`, `SHAKE_X`…).
+    pub fn name(self) -> &'static str {
+        match self {
+            Easing::No => "NO",
+            Easing::BounceOut => "BOUNCE_OUT",
+            Easing::BounceIn => "BOUNCE_IN",
+            Easing::InOutExpo => "IN_OUT_EXPO",
+            Easing::InOutBack => "IN_OUT_BACK",
+            Easing::InQuint => "IN_QUINT",
+            Easing::OutQuint => "OUT_QUINT",
+            Easing::ShakeX => "SHAKE_X",
+            Easing::ShakeY => "SHAKE_Y",
+            Easing::CartwheelCw => "CARTWHEEL_CW",
+            Easing::CartwheelCcw => "CARTWHEEL_CCW",
+        }
+    }
+
+    /// Все кривые в том же порядке, что и в оригинале.
+    pub const ALL: [Easing; 11] = [
+        Easing::No,
+        Easing::BounceOut,
+        Easing::BounceIn,
+        Easing::InOutExpo,
+        Easing::InOutBack,
+        Easing::InQuint,
+        Easing::OutQuint,
+        Easing::ShakeX,
+        Easing::ShakeY,
+        Easing::CartwheelCw,
+        Easing::CartwheelCcw,
+    ];
+
     pub fn is_shake(self) -> bool {
         matches!(self, Easing::ShakeX | Easing::ShakeY)
     }
@@ -126,19 +158,7 @@ pub fn sample(easing: Easing, t: f32, strength: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Easing; 11] = [
-        Easing::No,
-        Easing::BounceOut,
-        Easing::BounceIn,
-        Easing::InOutExpo,
-        Easing::InOutBack,
-        Easing::InQuint,
-        Easing::OutQuint,
-        Easing::ShakeX,
-        Easing::ShakeY,
-        Easing::CartwheelCw,
-        Easing::CartwheelCcw,
-    ];
+    const ALL: [Easing; 11] = Easing::ALL;
 
     #[test]
     fn every_curve_starts_at_zero_and_ends_at_one() {
@@ -171,6 +191,13 @@ mod tests {
         assert!(sample(Easing::BounceOut, 0.5, 1.0) <= 1.0);
         assert!(ALL.iter().all(|e| sample(*e, 0.3, 0.5).is_finite()));
         assert!(sample(Easing::InOutBack, 0.9, 1.0) > 1.0);
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for e in Easing::ALL {
+            assert_eq!(Easing::from_name(e.name()), Some(e), "{e:?}");
+        }
     }
 
     #[test]
