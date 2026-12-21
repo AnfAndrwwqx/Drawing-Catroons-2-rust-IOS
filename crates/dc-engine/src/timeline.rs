@@ -5,13 +5,16 @@
 //! в одном из двух кадров, в промежуточных не показываются. Камера и фон меняются линейно
 //! (фон — только если у обоих кадров одинаковое название фона).
 //!
+//! Авто-твины (`unit_tweens_v1.txt`, `camera_tweens_v1.txt`, `background_tweens_v1.txt`)
+//! учитываются, если их передать в `LazyTimeline::with_tweens`: внутри диапазона переход
+//! идёт по своей кривой, включая тряску и «колесо».
+//!
 //! Пока не учтено: прикреплённые юниты (slaves) двигаются независимо, а не вслед за хозяином;
-//! диапазоны авто-твинов из `unit_tweens_v1.txt`; переменная скорость кадров.
+//! переменная скорость кадров.
 
-use crate::camera::{tween, PictureMove, DEFAULT_SHAKE_FREQUENCY};
-use crate::easing::{Easing, DEFAULT_STRENGTH};
-use crate::nlerp::inbetween_states_at;
+use crate::camera::{tween, PictureMove};
 use crate::state::UnitState;
+use crate::tween::{span_curve, unit_inbetween, TweenManager};
 use dc_formats::ats::{Frame, Scene};
 use std::cell::RefCell;
 
@@ -88,13 +91,21 @@ pub fn key_frame(index: usize, key_index: usize, f: &Frame) -> Result<PlayFrame,
     })
 }
 
-fn inbetween(index: usize, key_index: usize, a: &PlayFrame, b: &PlayFrame, t: f32, held: &mut Vec<String>) -> PlayFrame {
+fn inbetween(
+    index: usize,
+    key_index: usize,
+    a: &PlayFrame,
+    b: &PlayFrame,
+    t: f32,
+    held: &mut Vec<String>,
+    tweens: &TweenManager,
+) -> PlayFrame {
     let mut units = Vec::with_capacity(a.units.len());
     for ua in &a.units {
         let Some(ub) = b.units.iter().find(|u| u.name == ua.name) else {
             continue;
         };
-        match inbetween_states_at(&ua.state, &ub.state, t) {
+        match unit_inbetween(tweens, &ua.name, key_index, &ua.state, &ub.state, t) {
             Ok(state) => units.push(PlayUnit { state, ..ua.clone() }),
             Err(e) => {
                 if !held.contains(&ua.name) {
@@ -106,16 +117,20 @@ fn inbetween(index: usize, key_index: usize, a: &PlayFrame, b: &PlayFrame, t: f3
         }
     }
     let background = if a.bg_name == b.bg_name {
-        tween(&a.background, &b.background, Easing::No, DEFAULT_STRENGTH, DEFAULT_SHAKE_FREQUENCY, t)
+        let (easing, strength, frequency, local) =
+            span_curve(tweens.background_span(key_index, key_index + 1), key_index, t);
+        tween(&a.background, &b.background, easing, strength, frequency, local)
     } else {
         a.background
     };
+    let (cam_easing, cam_strength, cam_frequency, cam_t) =
+        span_curve(tweens.camera_span(key_index, key_index + 1), key_index, t);
     PlayFrame {
         index,
         key_index,
         is_key: false,
         units,
-        camera: tween(&a.camera, &b.camera, Easing::No, DEFAULT_STRENGTH, DEFAULT_SHAKE_FREQUENCY, t),
+        camera: tween(&a.camera, &b.camera, cam_easing, cam_strength, cam_frequency, cam_t),
         background,
         bg_name: a.bg_name.clone(),
     }
@@ -130,6 +145,8 @@ pub struct LazyTimeline {
     pub interframes: usize,
     keys: Vec<PlayFrame>,
     held: RefCell<Vec<String>>,
+    /// Авто-твины сцены; пустой набор — обычная линейная интерполяция.
+    pub tweens: TweenManager,
 }
 
 impl LazyTimeline {
@@ -151,7 +168,16 @@ impl LazyTimeline {
             interframes: n,
             keys,
             held: RefCell::new(Vec::new()),
+            tweens: TweenManager::new(),
         })
+    }
+
+    /// Тот же таймлайн, но с авто-твинами сцены (кривые, тряска, «колесо»).
+    pub fn with_tweens(scene: &Scene, tweens: TweenManager) -> Result<LazyTimeline, String> {
+        let mut lt = LazyTimeline::new(scene)?;
+        crate::tween::describe(&tweens);
+        lt.tweens = tweens;
+        Ok(lt)
     }
 
     pub fn len(&self) -> usize {
@@ -180,7 +206,15 @@ impl LazyTimeline {
             return Some(f);
         }
         let t = r as f32 / step as f32;
-        Some(inbetween(i, k, &self.keys[k], &self.keys[k + 1], t, &mut self.held.borrow_mut()))
+        Some(inbetween(
+            i,
+            k,
+            &self.keys[k],
+            &self.keys[k + 1],
+            t,
+            &mut self.held.borrow_mut(),
+            &self.tweens,
+        ))
     }
 
     /// Юниты, которые не удалось интерполировать (остаются на месте).
@@ -189,7 +223,21 @@ impl LazyTimeline {
     }
 }
 
-/// Все кадры воспроизведения сразу (удобно для тестов; для больших сцен используйте `LazyTimeline`).
+/// Все кадры воспроизведения сразу (удобно для тестов; для больших сцен используйте `LazyTimeline`)
+/// с учётом авто-твинов сцены.
+pub fn build_timeline_with_tweens(scene: &Scene, tweens: TweenManager) -> Result<Timeline, String> {
+    let lt = LazyTimeline::with_tweens(scene, tweens)?;
+    let frames: Vec<PlayFrame> = (0..lt.len()).filter_map(|i| lt.frame(i)).collect();
+    Ok(Timeline {
+        width: lt.width,
+        height: lt.height,
+        interframes: lt.interframes,
+        frames,
+        held_units: lt.held_units(),
+    })
+}
+
+/// Все кадры воспроизведения сразу без авто-твинов.
 pub fn build_timeline(scene: &Scene) -> Result<Timeline, String> {
     let lt = LazyTimeline::new(scene)?;
     let frames: Vec<PlayFrame> = (0..lt.len()).filter_map(|i| lt.frame(i)).collect();
