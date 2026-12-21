@@ -342,8 +342,9 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     /// Вертикальный ползунок прозрачности + «во все кадры» (пункт 10).
     private func addOpacityBlock(_ name: String) {
         let alpha = editor.state?.units.first(where: { $0.name == name })?.alpha ?? 1
-        opacityCaption = panelCaption("ПРОЗР. \(Int(alpha * 100))%")
-        panelStack.addArrangedSubview(opacityCaption)
+        let caption = panelCaption("ПРОЗР. \(Int(alpha * 100))%")
+        opacityCaption = caption
+        panelStack.addArrangedSubview(caption)
 
         let (holder, slider) = verticalSlider(min: 0, max: 1, value: Float(alpha))
         slider.addTarget(self, action: #selector(opacityChanged(_:)), for: .valueChanged)

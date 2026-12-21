@@ -249,7 +249,7 @@ struct StudioView: View {
                     .transition(.opacity)
             }
         }
-        .onChange(of: store.message) { _, _ in
+        .onChange(of: store.message) { _ in
             // Короткий тост: показать и убрать, как в редакторе.
             toastText = store.message
             store.message = nil

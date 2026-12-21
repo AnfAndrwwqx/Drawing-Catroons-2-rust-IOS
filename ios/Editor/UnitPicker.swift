@@ -121,9 +121,11 @@ final class UnitPickerViewController: UITableViewController, UISearchResultsUpda
     }
 
     private func placeholder() -> UIImage? {
-        UIImage(systemName: "shippingbox",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .regular))
-            .withRenderingMode(.alwaysTemplate)
+        guard let img = UIImage(systemName: "shippingbox",
+                                withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)) else {
+            return nil
+        }
+        return img.withRenderingMode(.alwaysTemplate)
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
