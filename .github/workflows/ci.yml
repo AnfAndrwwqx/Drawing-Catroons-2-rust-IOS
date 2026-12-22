@@ -28,6 +28,10 @@ jobs:
               | head -30 | while IFS= read -r line; do
               echo "::error::$line"
             done
+            # Начало лога: первые ошибки компиляции и адреса файлов.
+            head -45 test.log | while IFS= read -r line; do
+              echo "::error::начало: $line"
+            done
             # Хвост лога: даже если шаблон ничего не нашёл, причина провала будет видна.
             tail -20 test.log | while IFS= read -r line; do
               echo "::error::хвост: $line"
