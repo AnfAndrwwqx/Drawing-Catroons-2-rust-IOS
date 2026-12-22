@@ -36,4 +36,6 @@ uint8_t *dc_editor_render_bin(DcEditor *e, int32_t mode, int32_t index, size_t *
 // kind: 0 — «ключ|файл» картинки, 1 — имя юнита. Освободить dc_log_free_string.
 char *dc_editor_name(DcEditor *e, int32_t kind, uint32_t id);
 uint8_t *dc_editor_image_by_id(DcEditor *e, uint32_t id, size_t *out_len);
+// PNG логотипа пака из .atp (может отсутствовать — тогда NULL). Освободить dc_bytes_free.
+uint8_t *dc_editor_pack_logo(DcEditor *e, const char *pack_name, size_t *out_len);
 #endif

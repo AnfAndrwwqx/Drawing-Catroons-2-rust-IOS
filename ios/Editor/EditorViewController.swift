@@ -27,6 +27,8 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     private var playButton: IconButton!
     private var insertButton: IconButton!
     private var propsButton: IconButton!
+    /// Подпись процента рядом с ползунком прозрачности.
+    private weak var opacityCaption: UILabel?
     private var frameButton: IconButton!
     private var undoButton: IconButton!
 
@@ -291,19 +293,28 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
                 let header = UILabel()
                 header.text = u
                 header.numberOfLines = 4
-                header.font = .systemFont(ofSize: 9, weight: .semibold)
+                header.font = .systemFont(ofSize: 12, weight: .bold)
                 header.textColor = .white
                 header.textAlignment = .center
                 header.backgroundColor = UIColor(red: 0.0, green: 0.74, blue: 0.5, alpha: 1)
-                header.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+                header.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
                 panelStack.addArrangedSubview(header)
+                // Пункт 10: прозрачность — вертикальный ползунок вместо переключения
+                // по кругу, плюс «во все кадры» для этого юнита.
+                addOpacityBlock(u)
+            } else {
+                // Пункт 11: без выделения — список слоёв сцены в порядке отрисовки.
+                addLayersList()
             }
             addPanelButton("ОТРАЗИТЬ", "props_flip", #selector(flipTapped), enabled: hasUnit)
             addPanelButton("КОПИР.", "props_copy", #selector(duplicateTapped), enabled: hasUnit)
             addPanelButton("ВЫШЕ", "props_up", #selector(layerUpTapped), enabled: hasUnit)
             addPanelButton("НИЖЕ", "props_down", #selector(layerDownTapped), enabled: hasUnit)
-            addPanelButton("ПРОЗР.", "props_opacity", #selector(fadeTapped), enabled: hasUnit)
             addPanelButton("КАДРЫ ПРЕДМЕТА", "props_state", #selector(statesTapped), enabled: hasUnit)
+            if hasUnit {
+                // Пункт 9: сколько кадров держится одно внутреннее состояние предмета.
+                addStateLimitBlock()
+            }
             addPanelButton("ИНФО", "props_hint", #selector(infoTapped), enabled: hasUnit)
             addPanelButton("УДАЛИТЬ", "props_delete", #selector(delUnitTapped), enabled: hasUnit)
             addPanelButton("TWEEN", "props_tween", #selector(tweenTapped), enabled: true)
@@ -316,16 +327,152 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             addPanelButton("КОПИРОВАТЬ", "frame_ops_copy", #selector(copyFrameTapped), enabled: true)
             addPanelButton("ВСТАВИТЬ", "frame_ops_paste", #selector(pasteFrameTapped), enabled: canPaste)
         }
-        panelWidth.constant = selectedTab == .none ? 0 : 96
+        panelWidth.constant = selectedTab == .none ? 0 : (canvas.selectedUnit == nil ? 124 : 104)
     }
 
     private func addPanelButton(_ title: String, _ iconName: String, _ action: Selector, enabled: Bool) {
-        let b = IconButton(title: title, icon: iconName, iconSize: 30, titleColor: .white, fontSize: 9)
+        let b = IconButton(title: title, icon: iconName, iconSize: 30, titleColor: .white, fontSize: 11)
         b.addTarget(self, action: action, for: .touchUpInside)
         b.isEnabled = enabled
         b.translatesAutoresizingMaskIntoConstraints = false
         b.heightAnchor.constraint(equalToConstant: 66).isActive = true
         panelStack.addArrangedSubview(b)
+    }
+
+    /// Вертикальный ползунок прозрачности + «во все кадры» (пункт 10).
+    private func addOpacityBlock(_ name: String) {
+        let alpha = editor.state?.units.first(where: { $0.name == name })?.alpha ?? 1
+        let caption = panelCaption("ПРОЗР. \(Int(alpha * 100))%")
+        opacityCaption = caption
+        panelStack.addArrangedSubview(caption)
+
+        let (holder, slider) = verticalSlider(min: 0, max: 1, value: Float(alpha))
+        slider.addTarget(self, action: #selector(opacityChanged(_:)), for: .valueChanged)
+        slider.addTarget(self, action: #selector(opacityCommitted(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        panelStack.addArrangedSubview(holder)
+
+        let applyAll = panelSmallButton("ВО ВСЕ КАДРЫ")
+        applyAll.addAction(UIAction { [weak self, weak slider] _ in
+            guard let self, let slider, let name = self.canvas.selectedUnit else { return }
+            let r = self.editor.execExtra(["op": "set_alpha_all", "name": name, "alpha": Double(slider.value)])
+            if r.ok {
+                let n = (r.extra?["frames"] as? Int) ?? 0
+                self.toast("Прозрачность во всех кадрах: \(n)")
+            } else {
+                self.toast(r.error ?? "не удалось применить ко всем кадрам")
+            }
+            self.canvas.reload()
+            self.refreshUI()
+        }, for: .touchUpInside)
+        panelStack.addArrangedSubview(applyAll)
+    }
+
+    /// Ползунок «сколько кадров держится внутреннее состояние предмета» (пункт 9).
+    private func addStateLimitBlock() {
+        let limit = editor.state?.state_limit ?? 0
+        let caption = panelCaption("КАДРЫ ПРЕДМЕТА")
+        panelStack.addArrangedSubview(caption)
+
+        let (holder, slider) = verticalSlider(min: 1, max: 20, value: Float(max(limit, 1)))
+        slider.addTarget(self, action: #selector(stateLimitCommitted(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        panelStack.addArrangedSubview(holder)
+
+        let off = panelSmallButton(limit == 0 ? "ВЫКЛ ✓" : "ВЫКЛ")
+        off.addAction(UIAction { [weak self] _ in
+            self?.run(["op": "set_state_limit", "limit": 0])
+            self?.toast("Автосмена кадров предмета выключена")
+        }, for: .touchUpInside)
+        panelStack.addArrangedSubview(off)
+    }
+
+    /// Слои сцены в порядке отрисовки (пункт 11): тап по строке выделяет юнит.
+    private func addLayersList() {
+        panelStack.addArrangedSubview(panelCaption("СЛОИ"))
+        let layers = editor.layers(selected: canvas.selectedUnit)
+        if layers.isEmpty {
+            panelStack.addArrangedSubview(panelCaption("на кадре нет фигур"))
+            return
+        }
+        // Сверху списка — верхний слой, как в списке слоёв оригинала.
+        for layer in layers.reversed() {
+            guard let name = layer["name"] as? String else { continue }
+            let b = panelSmallButton(layerTitle(name))
+            b.contentHorizontalAlignment = .leading
+            b.addAction(UIAction { [weak self] _ in
+                self?.canvas.selectUnit(name)
+                self?.run(["op": "state"])
+            }, for: .touchUpInside)
+            panelStack.addArrangedSubview(b)
+        }
+    }
+
+    private func layerTitle(_ name: String) -> String {
+        // `vk.gr2:кот#2` → `кот#2`: в узкой колонке видно, что именно выбрано.
+        let tail = name.split(separator: ":").last.map(String.init) ?? name
+        return tail.count > 18 ? String(tail.prefix(17)) + "…" : tail
+    }
+
+    private func panelCaption(_ text: String) -> UILabel {
+        let l = UILabel()
+        l.text = text
+        l.font = Palette.captionFont
+        l.textColor = .white
+        l.textAlignment = .center
+        l.numberOfLines = 2
+        l.adjustsFontSizeToFitWidth = true
+        l.minimumScaleFactor = 0.7
+        return l
+    }
+
+    private func panelSmallButton(_ title: String) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.setTitleColor(.white, for: .normal)
+        b.titleLabel?.font = Palette.captionFont
+        b.titleLabel?.numberOfLines = 2
+        b.titleLabel?.textAlignment = .center
+        b.backgroundColor = UIColor(white: 1, alpha: 0.08)
+        b.layer.cornerRadius = 6
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
+        return b
+    }
+
+    /// Вертикальный слайдер: UISlider поворачиваем на 90°, ширину задаём по высоте.
+    private func verticalSlider(min: Float, max: Float, value: Float) -> (UIView, UISlider) {
+        let holder = UIView()
+        holder.translatesAutoresizingMaskIntoConstraints = false
+        let slider = UISlider()
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.minimumValue = min
+        slider.maximumValue = max
+        slider.value = value
+        slider.transform = CGAffineTransform(rotationAngle: -.pi / 2)
+        holder.addSubview(slider)
+        NSLayoutConstraint.activate([
+            holder.heightAnchor.constraint(equalToConstant: 104),
+            slider.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+            slider.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+            slider.widthAnchor.constraint(equalToConstant: 96)
+        ])
+        return (holder, slider)
+    }
+
+    @objc private func opacityChanged(_ sender: UISlider) {
+        // Пока палец на ползунке, только показываем значение: команду шлём по
+        // отпусканию, иначе панель перестраивалась бы под пальцем.
+        opacityCaption?.text = "ПРОЗР. \(Int(sender.value * 100))%"
+    }
+
+    @objc private func opacityCommitted(_ sender: UISlider) {
+        guard let name = canvas.selectedUnit else { return }
+        run(["op": "set_alpha", "name": name, "alpha": Double(sender.value)])
+        toast("Прозрачность: \(Int(sender.value * 100))%")
+    }
+
+    @objc private func stateLimitCommitted(_ sender: UISlider) {
+        let limit = Int(sender.value.rounded())
+        run(["op": "set_state_limit", "limit": limit])
+        toast("Кадров на состояние: \(limit)")
     }
 
     // MARK: - Обновление интерфейса
@@ -426,14 +573,6 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
         }
     }
 
-    @objc private func fadeTapped() {
-        withUnit { name in
-            let current = editor.state?.units.first(where: { $0.name == name })?.alpha ?? 1
-            let next: Double = current > 0.9 ? 0.5 : (current > 0.4 ? 0.0 : 1.0)
-            run(["op": "set_alpha", "name": name, "alpha": next])
-        }
-    }
-
     @objc private func delUnitTapped() {
         withUnit { name in
             canvas.selectUnit(nil)
@@ -486,7 +625,9 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             toast("Нет паков. Импортируйте .atp на вкладке «Студия»")
             return
         }
-        let picker = UnitPickerViewController(packs: st.packs) { [weak self] pack, item in
+        let picker = UnitPickerViewController(packs: st.packs, logoFor: { [weak self] name in
+            self?.editor.packLogo(name).flatMap(UIImage.init(data:))
+        }) { [weak self] pack, item in
             self?.run(["op": "add_unit", "pack": pack, "item": item])
             if let u = self?.editor.state?.units.last?.name {
                 self?.canvas.selectUnit(u)

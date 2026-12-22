@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn single_point_unit_just_moves() {
         let one = |x: f32, y: f32| UnitState {
-            points: vec![StatePoint { id: 1, x, y, parent: None, is_base: true }],
+            points: vec![StatePoint { id: 1, x, y, parent: None, is_base: true, attachable: None, attached: None }],
             scale: 1.0,
             alpha: 1.0,
             flipped: false,

@@ -129,6 +129,10 @@ struct PackItemInfo: Decodable {
 struct PackInfo: Decodable {
     let name: String
     let human_name: String
+    /// Автор из `meta.txt`; у паков из сообщества пустой.
+    let author: String?
+    /// Есть ли в паке `logo.png`.
+    let has_logo: Bool?
     let items: [PackItemInfo]
 }
 
@@ -146,6 +150,8 @@ struct EditorState: Decodable {
     let can_redo: Bool
     let can_paste: Bool
     let dirty: Bool
+    /// Сколько кадров держится одно внутреннее состояние предмета (0 — автосмена выключена).
+    let state_limit: Int?
 }
 
 struct CommandExtra: Decodable {
@@ -257,6 +263,31 @@ final class Editor {
         let s = String(cString: raw)
         unitNameCache[id] = s
         return s
+    }
+
+    /// Слои сцены в порядке отрисовки (снизу вверх): панель без выделения.
+    func layers(selected: String?) -> [[String: Any]] {
+        var cmd: [String: Any] = ["op": "layers"]
+        if let selected { cmd["selected"] = selected }
+        guard let json = rawExec(cmd),
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              (obj["ok"] as? Bool) == true else { return [] }
+        return obj["extra"] as? [[String: Any]] ?? []
+    }
+
+    /// Проверяет `.atp` ядром (создаёт временный редактор). nil — пак принят.
+    static func validatePack(_ data: Data) -> String? {
+        let probe = Editor(newScene: "проверка пака")
+        return probe.addPack(data).map { _ in nil } ?? "ядро не приняло .atp"
+    }
+
+    /// PNG логотипа пака из `.atp` — для списка «Добавить».
+    func packLogo(_ name: String) -> Data? {
+        guard let p = ptr else { return nil }
+        var len: Int = 0
+        guard let raw = name.withCString({ dc_editor_pack_logo(p, $0, &len) }) else { return nil }
+        defer { dc_bytes_free(raw, len) }
+        return Data(bytes: raw, count: len)
     }
 
     func imageData(id: UInt32) -> Data? {

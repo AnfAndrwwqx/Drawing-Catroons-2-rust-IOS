@@ -15,6 +15,23 @@ enum Palette {
     static let undo = UIColor(red: 0.18, green: 0.62, blue: 0.88, alpha: 1)
     static let grayText = UIColor(white: 0.6, alpha: 1)
     static let cyan = UIColor(red: 0.16, green: 0.77, blue: 0.9, alpha: 1)
+
+    // Пункт 12 списка: шрифты интерфейса на ~20 % крупнее и заметно жирнее,
+    // заголовки — отдельным уровнем. Значения держим здесь, чтобы правки были
+    // в одном месте и не расползались по экранам.
+
+    /// Подпись кнопки на панели (было 10 — стало 12, вес полужирный).
+    static let buttonFontSize: CGFloat = 12
+    /// Заголовок группы/пака в списке.
+    static var headerFont: UIFont { .systemFont(ofSize: 17, weight: .semibold) }
+    /// Обычная строка списка.
+    static var bodyFont: UIFont { .systemFont(ofSize: 16, weight: .medium) }
+    /// Подпись мелким шрифтом (автор, единицы измерения).
+    static var captionFont: UIFont { .systemFont(ofSize: 13, weight: .regular) }
+    /// Заголовок панели свойств.
+    static var titleFont: UIFont { .systemFont(ofSize: 16, weight: .bold) }
+    /// Цифры кадров на ленте.
+    static var frameNumberFont: UIFont { .monospacedDigitSystemFont(ofSize: 12, weight: .semibold) }
 }
 
 /// Кнопка «иконка + подпись» как на боковых панелях оригинала.
@@ -28,7 +45,7 @@ final class IconButton: UIControl {
     var activeColor = UIColor(white: 0.35, alpha: 1)
 
     init(title: String, icon iconName: String, selectedIcon: String? = nil, iconSize: CGFloat = 34,
-         titleColor: UIColor = .white, fontSize: CGFloat = 10) {
+         titleColor: UIColor = .white, fontSize: CGFloat = Palette.buttonFontSize) {
         normalImage = icon(iconName)
         selectedImage = selectedIcon.flatMap { icon($0) }
         normalTitleColor = titleColor
@@ -42,7 +59,7 @@ final class IconButton: UIControl {
 
         titleLabel.text = title
         titleLabel.textColor = titleColor
-        titleLabel.font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+        titleLabel.font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
         titleLabel.textAlignment = .center
         titleLabel.numberOfLines = 2
         titleLabel.adjustsFontSizeToFitWidth = true
@@ -130,11 +147,11 @@ final class FrameStripView: UIView {
         let dot = icon("frame_stick_notsel")
         let sel = icon("frame_stick_sel")
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold),
+            .font: Palette.frameNumberFont,
             .foregroundColor: UIColor.white
         ]
         let small: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 8, weight: .regular),
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
             .foregroundColor: UIColor(white: 1, alpha: 0.55)
         ]
         for r in 0..<w.n {

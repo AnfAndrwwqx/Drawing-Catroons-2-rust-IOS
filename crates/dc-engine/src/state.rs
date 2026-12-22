@@ -10,6 +10,10 @@ pub struct StatePoint {
     /// Родительская точка; у базовой точки нет родителя.
     pub parent: Option<i64>,
     pub is_base: bool,
+    /// `attachable` из файла (`master`/`slave`); для привязки точек.
+    pub attachable: Option<String>,
+    /// `attached` из файла: `<имя юнита>&<id точки>` у ведомой точки.
+    pub attached: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +41,8 @@ impl UnitState {
                 y: p.y as f32,
                 parent: p.parent,
                 is_base,
+                attachable: p.attrs.get("attachable").map(|v| v.trim().to_string()),
+                attached: p.attrs.get("attached").map(|v| v.trim().to_string()),
             });
         }
         let st = UnitState {
@@ -171,9 +177,9 @@ impl UnitState {
 pub(crate) fn arm(base: (f32, f32), elbow: (f32, f32), hand: (f32, f32)) -> UnitState {
     UnitState {
         points: vec![
-            StatePoint { id: 1, x: base.0, y: base.1, parent: None, is_base: true },
-            StatePoint { id: 2, x: elbow.0, y: elbow.1, parent: Some(1), is_base: false },
-            StatePoint { id: 3, x: hand.0, y: hand.1, parent: Some(2), is_base: false },
+            StatePoint { id: 1, x: base.0, y: base.1, parent: None, is_base: true, attachable: None, attached: None },
+            StatePoint { id: 2, x: elbow.0, y: elbow.1, parent: Some(1), is_base: false, attachable: None, attached: None },
+            StatePoint { id: 3, x: hand.0, y: hand.1, parent: Some(2), is_base: false, attachable: None, attached: None },
         ],
         scale: 1.0,
         alpha: 1.0,

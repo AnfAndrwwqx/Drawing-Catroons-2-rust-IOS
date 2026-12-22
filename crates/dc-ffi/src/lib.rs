@@ -299,6 +299,24 @@ pub unsafe extern "C" fn dc_editor_image_by_id(e: *mut DcEditor, id: u32, out_le
     }
 }
 
+/// PNG логотипа пака (`logo.png` внутри `.atp`) по системному имени пака.
+/// Освободить `dc_bytes_free`. Пустой пак/нет логотипа — null.
+///
+/// # Safety
+/// `name` — C-строка, `out_len` — указатель на usize.
+#[no_mangle]
+pub unsafe extern "C" fn dc_editor_pack_logo(e: *mut DcEditor, name: *const c_char, out_len: *mut usize) -> *mut u8 {
+    let Some(s) = editor(e) else { return std::ptr::null_mut() };
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(name) = CStr::from_ptr(name).to_str() else { return std::ptr::null_mut() };
+    match caught("pack_logo", || s.pack_logo(name)) {
+        Some(Some(b)) => leak_bytes(b, out_len),
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// # Safety
 /// Указатель и длина из `dc_editor_image` / `dc_editor_save`.
 #[no_mangle]

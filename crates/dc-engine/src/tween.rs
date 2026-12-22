@@ -267,8 +267,8 @@ mod tests {
     fn unit_state(x: f32) -> UnitState {
         UnitState {
             points: vec![
-                StatePoint { id: 1, x, y: 0.0, parent: None, is_base: true },
-                StatePoint { id: 2, x: x + 10.0, y: 0.0, parent: Some(1), is_base: false },
+                StatePoint { id: 1, x, y: 0.0, parent: None, is_base: true, attachable: None, attached: None },
+                StatePoint { id: 2, x: x + 10.0, y: 0.0, parent: Some(1), is_base: false, attachable: None, attached: None },
             ],
             scale: 1.0,
             alpha: 1.0,
