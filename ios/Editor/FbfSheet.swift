@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// Покадровая анимация предмета — как `FBFAnimationFragment` в оригинале.
+/// Покадровая анимация предмета — экран как `FBFAnimationFragment` в оригинале.
 ///
-/// У юнита задаётся диапазон кадров сцены, период (через сколько кадров
-/// меняется внутренняя картинка предмета, 1–20) и повтор. Картинки идут
-/// только вперёд: без повтора анимация замирает на последней.
+/// В оригинале это диалог «АНИМАЦИЯ» с кнопкой «ДИАПАЗОН КАДРОВ a-b», ползунком
+/// «Скорость анимации 1…11», галочкой «Чередовать прямой и обратный порядок
+/// кадров» и переключателем «АНИМАЦИЯ ВКЛЮЧЕНА / ВЫКЛЮЧЕНА». Данные те же, что
+/// пишутся в `animations_v2.txt`: юнит, начало и конец диапазона по кадрам сцены,
+/// период (кадров на картинку) и признак чередования.
 struct FbfSheet: View {
     let editor: Editor
     let currentFrame: Int
@@ -14,23 +16,25 @@ struct FbfSheet: View {
 
     @State private var start: Double = 0
     @State private var end: Double = 0
-    @State private var period: Double = 3
-    @State private var loop = true
-    @State private var existing: [[String: Any]] = []
+    /// Положение ползунка скорости 1…11, как в оригинале.
+    @State private var speed: Double = 9
+    /// «Чередовать прямой и обратный порядок кадров» — это поле `loop`.
+    @State private var alternate = false
     @State private var toast: String?
     @Environment(\.dismiss) private var dismiss
 
-    private var unitAnimation: [String: Any]? {
+    /// Период (кадров на картинку) по положению ползунка: как `getPeriod` в оригинале.
+    private var period: Int { 53 - 5 * (Int(speed.rounded()) - 1) }
+
+    private var animation: [String: Any]? {
         guard let selectedUnit else { return nil }
-        return existing.first { ($0["unitname"] as? String) == selectedUnit }
+        return editor.fbfList().first { ($0["unitname"] as? String) == selectedUnit }
     }
 
-    private var hasPictures: Bool {
-        // Покадровая анимация имеет смысл только у предмета с несколькими
-        // внутренними картинками — иначе менять нечего.
-        guard let selectedUnit else { return false }
-        let r = editor.execExtra(["op": "item_states", "unit": selectedUnit])
-        return ((r.extra?["states"] as? [Any])?.count ?? 0) > 1
+    private var statesCount: Int {
+        guard let selectedUnit else { return 0 }
+        let extra = editor.execExtra(["op": "item_states", "unit": selectedUnit]).extra
+        return (extra?["states"] as? [Any])?.count ?? 0
     }
 
     var body: some View {
@@ -44,28 +48,31 @@ struct FbfSheet: View {
                     }
                 }
 
-                Section("Диапазон кадров") {
+                Section {
                     Stepper(value: $start, in: 0...Double(max(frames - 1, 0)), step: 1) {
-                        Text("С \(Int(start) + 1)-го кадра")
+                        Text("ДИАПАЗОН КАДРОВ: с \(Int(start) + 1)-го")
                     }
                     Stepper(value: $end, in: 0...Double(max(frames - 1, 0)), step: 1) {
-                        Text("По \(Int(end) + 1)-й кадр")
+                        Text("по \(Int(end) + 1)-й кадр")
                     }
-                }
-
-                Section("Скорость") {
-                    HStack {
-                        Text("Кадров на картинку")
-                        Spacer()
-                        Text("\(Int(period))").monospacedDigit().foregroundColor(.secondary)
-                    }
-                    Slider(value: $period, in: 1...20, step: 1)
                 }
 
                 Section {
-                    Toggle("Повторять по кругу", isOn: $loop)
+                    HStack {
+                        Text("Скорость анимации")
+                        Spacer()
+                        Text("\(Int(speed.rounded()))").monospacedDigit().foregroundColor(.secondary)
+                    }
+                    Slider(value: $speed, in: 1...11, step: 1)
+                    Text("\(period) кадров на картинку")
+                        .font(Palette.captionFont.swiftUIFont)
+                        .foregroundColor(.secondary)
+                }
+
+                Section {
+                    Toggle("Чередовать прямой и обратный порядок кадров", isOn: $alternate)
                 } footer: {
-                    Text("Без повтора анимация доходит до последней картинки и остаётся на ней. Обратно кадры не идут.")
+                    Text("Без галочки картинки идут по кругу вперёд: после последней снова первая. С галочкой — вперёд и назад по очереди.")
                         .font(Palette.captionFont.swiftUIFont)
                 }
 
@@ -75,30 +82,23 @@ struct FbfSheet: View {
 
                 Section {
                     Button {
-                        apply()
+                        toggle()
                     } label: {
-                        Label("Включить анимацию", systemImage: "play.circle")
+                        Label(animation == nil ? "АНИМАЦИЯ ВЫКЛЮЧЕНА" : "АНИМАЦИЯ ВКЛЮЧЕНА",
+                              systemImage: animation == nil ? "circle" : "checkmark.circle.fill")
                     }
-                    .disabled(selectedUnit == nil || !hasPictures)
-
-                    if unitAnimation != nil {
-                        Button(role: .destructive) {
-                            remove()
-                        } label: {
-                            Label("Убрать анимацию", systemImage: "trash")
-                        }
-                    }
+                    .disabled(selectedUnit == nil || statesCount < 2)
                 } footer: {
-                    if selectedUnit != nil && !hasPictures {
-                        Text("У этой фигуры нет внутренних кадров — менять нечего.")
+                    if selectedUnit != nil && statesCount < 2 {
+                        Text("У этой фигуры нет внутренних кадров — анимировать нечего.")
                             .font(Palette.captionFont.swiftUIFont)
                     }
                 }
             }
-            .navigationTitle("Кадры предмета")
+            .navigationTitle("Анимация")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") {
+                    Button("ОК") {
                         onDone()
                         dismiss()
                     }
@@ -109,19 +109,25 @@ struct FbfSheet: View {
     }
 
     private func load() {
-        existing = editor.fbfList()
         start = Double(currentFrame)
         end = Double(max(frames - 1, currentFrame))
-        if let a = unitAnimation {
+        if let a = animation {
             start = Double((a["startFrameId"] as? Int) ?? currentFrame)
             end = Double((a["endFrameId"] as? Int) ?? max(frames - 1, currentFrame))
-            period = Double((a["period"] as? Int) ?? 3)
-            loop = (a["loop"] as? Bool) ?? true
+            let p = (a["period"] as? Int) ?? 28
+            speed = Double(((53 - p) / 5 + 1).clamped(to: 1...11))
+            alternate = (a["loop"] as? Bool) ?? false
         }
     }
 
-    private func apply() {
+    /// Одна кнопка, как в оригинале: нет анимации — включает, есть — выключает.
+    private func toggle() {
         guard let unit = selectedUnit else { return }
+        if animation != nil {
+            let r = editor.exec(["op": "fbf_remove", "unit": unit])
+            toast = r?.ok == true ? "Анимация выключена" : (r?.error ?? "ядро не ответило")
+            return
+        }
         let s = Int(start.rounded())
         let e = Int(end.rounded())
         guard e >= s else {
@@ -129,19 +135,17 @@ struct FbfSheet: View {
             return
         }
         let r = editor.exec(["op": "fbf_set", "unit": unit, "start": s, "end": e,
-                             "period": Int(period.rounded()), "loop": loop])
+                             "period": period, "loop": alternate])
         if r?.ok == true {
-            toast = "Анимация включена: кадры \(s + 1)–\(e + 1), период \(Int(period))"
-            existing = editor.fbfList()
+            toast = "Анимация включена: кадры \(s + 1)–\(e + 1), скорость \(Int(speed.rounded()))"
         } else {
             toast = r?.error ?? "ядро не ответило"
         }
     }
+}
 
-    private func remove() {
-        guard let unit = selectedUnit else { return }
-        let r = editor.exec(["op": "fbf_remove", "unit": unit])
-        toast = r?.ok == true ? "Анимация убрана" : (r?.error ?? "ядро не ответило")
-        existing = editor.fbfList()
+private extension Comparable {
+    func clamped(to r: ClosedRange<Self>) -> Self {
+        min(max(self, r.lowerBound), r.upperBound)
     }
 }

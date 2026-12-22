@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const SRC: &str = "editor";
+/// Старый (наш собственный) атрибут сцены «кадров на одно состояние предмета».
+/// Оригинал его не знает; при открытии переносим значение в `animations_v2.txt`.
+const LEGACY_STATE_LIMIT_ATTR: &str = "auto_state_limit";
 const MAX_UNDO: usize = 100;
 /// Версия формата сцены, с которой приложение сохраняет новые сцены (самая новая в демо).
 const SCENE_VERSION_CODE: i64 = 376;
@@ -42,6 +45,9 @@ pub struct Session {
     pub dirty: bool,
     /// Идентификаторы имён картинок и юнитов для бинарного кадра.
     pub names: Interners,
+    /// Скрывать ли служебные кости (у которых нет ни одной картинки).
+    /// Это только вид редактора: в файлы сцены флаг не пишется.
+    hide_service_bones: bool,
     timeline: Option<LazyTimeline>,
     clipboard: Option<Frame>,
     undo: Vec<Snapshot>,
@@ -125,6 +131,8 @@ impl Session {
         if ats.scene.frames.is_empty() {
             return Err("в сцене нет ни одного кадра".into());
         }
+        let mut ats = ats;
+        migrate_legacy_animations(&mut ats);
         dc_log::info(SRC, format!("Открыта сцена «{name}», кадров {}", ats.scene.frames.len()));
         Ok(Session {
             ats,
@@ -133,6 +141,7 @@ impl Session {
             name,
             dirty: false,
             names: Interners::default(),
+            hide_service_bones: false,
             timeline: None,
             clipboard: None,
             undo: Vec::new(),
@@ -675,7 +684,16 @@ impl Session {
         let mut pf = key_frame(i, i, &self.ats.scene.frames[i])?;
         self.prepare_frame(&mut pf, false);
         let (w, h) = (self.ats.scene.width as f32, self.ats.scene.height as f32);
-        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, true))
+        Ok(render_frame(
+            &pf,
+            w,
+            h,
+            &mut self.lib,
+            &self.ats.files,
+            &mut self.names,
+            true,
+            self.hide_service_bones,
+        ))
     }
 
     /// Общая подготовка кадра к отрисовке: привязка точек и покадровая
@@ -714,11 +732,15 @@ impl Session {
                 return Err(format!("кадра {v} нет в сцене"));
             }
         }
-        if start != dc_formats::fbf::NO_BOUND
-            && end != dc_formats::fbf::NO_BOUND
-            && start > end
-        {
+        if start != dc_formats::fbf::NO_BOUND && end != dc_formats::fbf::NO_BOUND && start > end {
             return Err("начало диапазона позже конца".into());
+        }
+        if !(dc_formats::fbf::MIN_PERIOD..=dc_formats::fbf::MAX_PERIOD).contains(&period) {
+            return Err(format!(
+                "период {period} вне диапазона {}…{}",
+                dc_formats::fbf::MIN_PERIOD,
+                dc_formats::fbf::MAX_PERIOD
+            ));
         }
         self.push_undo();
         let mut list = dc_formats::fbf::read(&self.ats)?;
@@ -745,9 +767,14 @@ impl Session {
 
     /// Проставляет картинки юнитов по покадровой анимации для этого кадра.
     ///
-    /// Отсчёт идёт от начала диапазона по ключевым кадрам сцены, картинки
-    /// берутся в порядке `weight` (как `ORDER BY state_weight` в редакторе
-    /// предмета), только вперёд: без `loop` анимация замирает на последней.
+    /// Как в оригинале (`OngoingAnimations.startAnimationFor` + `Unit.nextState`):
+    /// анимация работает, пока кадр попадает в диапазон (по ключевым кадрам),
+    /// картинка меняется каждые `period` кадров воспроизведения, порядок —
+    /// по возрастанию `state`; с флагом `loop` картинки чередуются
+    /// «вперёд-назад», без него идут по кругу только вперёд.
+    ///
+    /// Трогаем только те юниты, у которых есть запись в `animations_v2.txt`
+    /// и больше одной картинки: остальные остаются как в файле сцены.
     fn apply_fbf(&mut self, pf: &mut PlayFrame) {
         if pf.units.is_empty() {
             return;
@@ -759,17 +786,37 @@ impl Session {
         if anims.is_empty() {
             return;
         }
+        // Кадр воспроизведения → номер кадра внутри диапазона. В таймлайне
+        // после каждого ключевого кадра идёт `interframes` промежуточных,
+        // поэтому ключевой кадр `k` начинается с кадра `k * (interframes + 1)`.
+        let span = (self.ats.scene.interframes.max(0) as usize) + 1;
         let key = pf.key_index;
         for u in pf.units.iter_mut() {
             let Some(anim) = anims.iter().find(|a| a.unitname == u.name) else { continue };
+            if !anim.covers_index(key) {
+                continue;
+            }
             let Some(item) = self.lib.item_for(&u.name, &self.ats.files) else { continue };
             let states = item.states();
             if states.len() < 2 {
                 continue;
             }
-            let Some(idx) = anim.picture_index(key, states.len()) else { continue };
+            let first_key = if anim.start_frame_id < 0 { 0 } else { anim.start_frame_id as usize };
+            let start_movie = first_key * span;
+            let offset = pf.index.saturating_sub(start_movie);
+            let idx = anim.picture_index(offset, states.len()).min(states.len() - 1);
             u.state.assets_state = states[idx];
         }
+    }
+
+    /// Скрывать ли кости без картинки (служебные). Возвращает новое значение.
+    pub fn set_hide_service_bones(&mut self, hide: bool) -> bool {
+        self.hide_service_bones = hide;
+        hide
+    }
+
+    pub fn hide_service_bones(&self) -> bool {
+        self.hide_service_bones
     }
 
     fn ensure_timeline(&mut self) -> Result<(), String> {
@@ -854,7 +901,16 @@ impl Session {
         let mut pf = t.frame(i).ok_or_else(|| format!("кадра воспроизведения {i} нет"))?;
         let (w, h) = (t.width, t.height);
         self.prepare_frame(&mut pf, true);
-        Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, false))
+        Ok(render_frame(
+            &pf,
+            w,
+            h,
+            &mut self.lib,
+            &self.ats.files,
+            &mut self.names,
+            false,
+            self.hide_service_bones,
+        ))
     }
 
     /// Ключевой кадр, к которому относится кадр воспроизведения `i` (для подсветки в ленте).
@@ -924,12 +980,54 @@ impl Session {
             "units": units,
             "packs": packs,
             "fbf": self.fbf_list().unwrap_or_default(),
+            "hide_service_bones": self.hide_service_bones,
             "camera": [cam.scale, cam.rotate, cam.tx, cam.ty],
             "can_undo": self.can_undo(),
             "can_redo": self.can_redo(),
             "can_paste": self.has_clipboard(),
             "dirty": self.dirty
         })
+    }
+}
+
+/// Перенос «старых анимаций» в формат оригинала (`animations_v2.txt`).
+///
+/// Раньше (до появления настоящего формата) авто-смена кадров предмета хранилась
+/// в атрибуте сцены `auto_state_limit` — «сколько кадров держится одна картинка»
+/// для всех предметов сразу. Оригинал так не умеет: у него анимация заводится
+/// каждому юниту отдельно. Чтобы сцены, сохранённые старыми сборками, не теряли
+/// настройку, при открытии раскладываем её по юнитам, у которых больше одной
+/// картинки: диапазон — вся сцена, период — прежний лимит, без чередования.
+fn migrate_legacy_animations(ats: &mut Ats) {
+    if !dc_formats::fbf::read(ats).unwrap_or_default().is_empty() {
+        return;
+    }
+    let limit: i64 = match ats.scene.attrs.get(LEGACY_STATE_LIMIT_ATTR).and_then(|v| v.trim().parse().ok()) {
+        Some(v) if v > 0 => v,
+        _ => return,
+    };
+    let period = limit.clamp(dc_formats::fbf::MIN_PERIOD, dc_formats::fbf::MAX_PERIOD);
+    let mut names: Vec<String> = Vec::new();
+    for f in &ats.scene.frames {
+        for u in &f.units {
+            if !names.contains(&u.name) {
+                names.push(u.name.clone());
+            }
+        }
+    }
+    let anims: Vec<FbfAnimation> = names
+        .iter()
+        .map(|n| FbfAnimation::new(n, dc_formats::fbf::NO_BOUND, dc_formats::fbf::NO_BOUND, period, false))
+        .collect();
+    if anims.is_empty() {
+        return;
+    }
+    match dc_formats::fbf::write(ats, &anims) {
+        Ok(()) => dc_log::info(
+            SRC,
+            format!("старая анимация (лимит {limit}) перенесена в animations_v2.txt: юнитов {}", anims.len()),
+        ),
+        Err(e) => dc_log::warn(SRC, format!("старую анимацию перенести не удалось: {e}")),
     }
 }
 
@@ -1028,12 +1126,35 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_limit_is_carried_into_the_new_animation_file() {
+        // Сцены, сохранённые до появления настоящего формата, хранили «сколько кадров
+        // держится картинка» в атрибуте auto_state_limit. При открытии настройка
+        // должна переехать в animations_v2.txt, иначе старая анимация потеряется.
+        let mut s = session_with_unit();
+        s.ats.scene.attrs.insert("auto_state_limit".into(), "4".into());
+        let bytes = s.save().unwrap();
+        let mut back = Session::open(&bytes, "x").unwrap();
+        let list = back.fbf_list().unwrap();
+        assert_eq!(list.len(), 1, "появилась запись анимации");
+        assert_eq!(list[0].unitname, "p:arm");
+        assert_eq!(list[0].period, 4);
+        assert_eq!(list[0].start_frame_id, dc_formats::fbf::NO_BOUND);
+        assert!(!back.hide_service_bones());
+
+        // Повторное открытие ничего не дублирует.
+        let again = Session::open(&back.save().unwrap(), "x").unwrap();
+        assert_eq!(again.fbf_list().unwrap().len(), 1);
+    }
+
+    #[test]
     fn fbf_set_rejects_bad_ranges() {
         let mut s = session_with_unit();
         s.add_frame();
         assert!(s.fbf_set("p:arm", 1, 0, 2, false).is_err(), "начало позже конца");
         assert!(s.fbf_set("p:arm", 0, 99, 2, false).is_err(), "такого кадра нет");
         assert!(s.fbf_set("", 0, 1, 2, false).is_err(), "пустое имя");
+        assert!(s.fbf_set("p:arm", 0, 1, 0, false).is_err(), "период меньше минуты");
+        assert!(s.fbf_set("p:arm", 0, 1, 99, false).is_err(), "период больше предела");
     }
 
     #[test]

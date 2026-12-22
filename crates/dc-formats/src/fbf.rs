@@ -6,20 +6,41 @@
 //! из полей класса, поэтому имена — `unitname`, `startFrameId`, `endFrameId`,
 //! `period`, `loop`.
 //!
-//! Смысл (по `FBFAnimation.inRange` / `toIndices`): у юнита есть диапазон
-//! кадров сцены (по `id` кадров, `-1` — без границы), внутри диапазона
-//! внутренние картинки предмета (`state`) сменяются каждые `period` кадров
-//! воспроизведения; `loop` включает повтор, назад кадры не идут никогда.
+//! Смысл (по `FBFAnimation.inRange` / `toIndices` и `OngoingAnimations.startAnimationFor`
+//! вместе с `Unit.nextState`): у юнита есть диапазон кадров сцены (по `id` кадров,
+//! `-1` — без границы). Внутри диапазона картинки предмета (`state`) меняются
+//! каждые `period` кадров воспроизведения и идут **по кругу** (после последней
+//! снова первая). Флаг `loop` — это галочка «Чередовать прямой и обратный порядок
+//! кадров» в оригинале: с ней после последней картинки порядок разворачивается
+//! и картинки идут назад до первой (`Unit.nextState` крутит список и меняет
+//! направление на границах).
 
 use serde::{Deserialize, Serialize};
 
 use crate::ats::Ats;
 
 pub const FILE: &str = "animations_v2.txt";
-/// Пределы периода из оригинала (`FBFAnimation.MIN_PERIOD`/`MAX_PERIOD`);
-/// в интерфейсе период задаётся ползунком 1…20.
+/// Пределы периода: ползунок оригинала даёт 53…3 (`getPeriod`), ниже 1 период
+/// не бывает — иначе деление на ноль. `MAX_PERIOD` — самый медленный край ползунка.
 pub const MIN_PERIOD: i64 = 1;
-pub const MAX_PERIOD: i64 = 20;
+pub const MAX_PERIOD: i64 = 53;
+
+/// Ползунок скорости в оригинале (`FBFAnimationFragment`): 11 положений,
+/// `getPeriod(скорость) = 53 - 5 * скорость` при скорости 0…10, а в подписи
+/// «Скорость анимации N» показывается скорость+1, то есть 1…11.
+pub const SPEED_MIN: i64 = 1;
+pub const SPEED_MAX: i64 = 11;
+
+/// Период (кадров на картинку) для положения ползунка 1…11 — как `getPeriod`.
+pub fn period_for_speed(speed: i64) -> i64 {
+    MAX_PERIOD - 5 * (speed.clamp(SPEED_MIN, SPEED_MAX) - 1)
+}
+
+/// Положение ползунка 1…11 для периода — как `getSpeed(period)` (обратная к предыдущей).
+pub fn speed_for_period(period: i64) -> i64 {
+    let p = period.clamp(period_for_speed(SPEED_MAX), MAX_PERIOD);
+    ((MAX_PERIOD - p) / 5 + 1).clamp(SPEED_MIN, SPEED_MAX)
+}
 /// Значение «границы нет» в `startFrameId`/`endFrameId`.
 pub const NO_BOUND: i64 = -1;
 
@@ -51,17 +72,34 @@ impl FbfAnimation {
         }
     }
 
-    /// Номер внутренней картинки для кадра сцены `frame_index` (0 — первый).
+    /// Номер внутренней картинки для смещения `offset` кадров от начала диапазона.
     ///
-    /// Без зацикливания последовательность доходит до последней картинки и
-    /// стоит на ней — поэтому «туда-обратно» невозможно.
-    pub fn picture_index(&self, frame_index: usize, pictures: usize) -> Option<usize> {
-        if pictures == 0 {
-            return None;
+    /// Шаг — каждые `period` кадров (как счётчик `AnimationState.counter` в
+    /// оригинале). Без `loop` картинки идут по кругу вперёд; с `loop` — вперёд
+    /// до последней и назад до первой («чередовать прямой и обратный порядок»).
+    pub fn picture_index(&self, offset: usize, pictures: usize) -> usize {
+        if pictures <= 1 {
+            return 0;
         }
-        let period = self.period.max(MIN_PERIOD) as usize;
+        let period = self.period.clamp(MIN_PERIOD, MAX_PERIOD) as usize;
+        let step = offset / period;
+        if self.loop_on {
+            let cycle = 2 * (pictures - 1);
+            let pos = step % cycle;
+            if pos < pictures {
+                pos
+            } else {
+                cycle - pos
+            }
+        } else {
+            step % pictures
+        }
+    }
+
+    /// Попадает ли ключевой кадр сцены (индекс) в диапазон анимации.
+    pub fn covers_index(&self, key_index: usize) -> bool {
         let first = if self.start_frame_id == NO_BOUND {
-            0
+            return true;
         } else {
             self.start_frame_id.max(0) as usize
         };
@@ -70,15 +108,7 @@ impl FbfAnimation {
         } else {
             self.end_frame_id.max(0) as usize
         };
-        if frame_index < first || frame_index > last {
-            return None;
-        }
-        let step = (frame_index - first) / period;
-        Some(if self.loop_on {
-            step % pictures
-        } else {
-            step.min(pictures - 1)
-        })
+        key_index >= first && key_index <= last
     }
 }
 
@@ -185,31 +215,42 @@ mod tests {
     }
 
     #[test]
-    fn pictures_go_forward_only_without_ping_pong() {
+    fn without_loop_pictures_go_round_forward() {
+        // Как `Unit.nextState`: список картинок крутится, после последней идёт первая.
         let a = FbfAnimation::new("p:a", 10, 30, 2, false);
-        assert_eq!(a.picture_index(10, 3), Some(0));
-        assert_eq!(a.picture_index(12, 3), Some(1));
-        assert_eq!(a.picture_index(14, 3), Some(2));
-        assert_eq!(a.picture_index(16, 3), Some(2), "дальше последней картинки не идём");
-        assert_eq!(a.picture_index(20, 3), Some(2));
-        assert_eq!(a.picture_index(29, 3), Some(2));
-        assert_eq!(a.picture_index(9, 3), None, "до диапазона — как в файле");
-        assert_eq!(a.picture_index(31, 3), None, "после диапазона — как в файле");
+        assert_eq!(a.picture_index(0, 3), 0);
+        assert_eq!(a.picture_index(2, 3), 1);
+        assert_eq!(a.picture_index(4, 3), 2);
+        assert_eq!(a.picture_index(6, 3), 0, "после последней — снова первая");
+        assert_eq!(a.picture_index(5, 3), 2, "смена ровно каждые period кадров");
+        assert_eq!(a.picture_index(0, 1), 0, "одна картинка — менять нечего");
     }
 
     #[test]
-    fn loop_wraps_around() {
+    fn loop_means_back_and_forth_like_the_original_checkbox() {
         let a = FbfAnimation::new("p:a", 0, 20, 1, true);
-        assert_eq!(a.picture_index(0, 3), Some(0));
-        assert_eq!(a.picture_index(3, 3), Some(0));
-        assert_eq!(a.picture_index(4, 3), Some(1));
+        let seq: Vec<usize> = (0..9).map(|i| a.picture_index(i, 3)).collect();
+        assert_eq!(seq, vec![0, 1, 2, 1, 0, 1, 2, 1, 0], "чередование прямого и обратного");
     }
 
     #[test]
-    fn no_bounds_means_whole_scene() {
-        let a = FbfAnimation::new("p:a", NO_BOUND, NO_BOUND, 2, false);
-        assert_eq!(a.picture_index(0, 2), Some(0));
-        assert_eq!(a.picture_index(2, 2), Some(1));
-        assert_eq!(a.picture_index(999, 2), Some(1));
+    fn speed_matches_the_original_slider() {
+        // getPeriod(0)=53 … getPeriod(10)=3, подпись — скорость+1 (1…11).
+        assert_eq!(period_for_speed(1), 53);
+        assert_eq!(period_for_speed(11), 3);
+        assert_eq!(period_for_speed(6), 28);
+        for s in SPEED_MIN..=SPEED_MAX {
+            assert_eq!(speed_for_period(period_for_speed(s)), s, "скорость {s} туда и обратно");
+        }
+    }
+
+    #[test]
+    fn range_is_checked_by_key_frame_index() {
+        let a = FbfAnimation::new("p:a", 3, 7, 2, false);
+        assert!(!a.covers_index(2));
+        assert!(a.covers_index(3));
+        assert!(a.covers_index(7));
+        assert!(!a.covers_index(8));
+        assert!(FbfAnimation::new("p:a", NO_BOUND, NO_BOUND, 2, false).covers_index(999));
     }
 }

@@ -75,10 +75,16 @@ impl Item {
     /// Порт `UnitAssets.getDrawable`: ищет картинку для кости; у отзеркаленного юнита сначала
     /// «родные» отзеркаленные, затем обычные (тогда картинку нужно отразить при рисовании).
     /// Возвращает индекс в `assets`.
+    /// Картинка кости для состояния `state`.
+    ///
+    /// Если у этой кости такого состояния нет, берём ближайшее по номеру
+    /// (в первую очередь состояние 0, затем просто ближайшее). Иначе при
+    /// смене кадра предмета кость с «дыркой» в состояниях исчезала бы совсем —
+    /// именно так пропадали текстуры.
     pub fn drawable_idx(&self, start: i64, end: i64, flipped: bool, state: i64) -> Option<usize> {
-        // Один проход без выделения памяти: (есть ли такая кость, индекс с нужным состоянием, индекс состояния 0).
-        let scan = |native: bool| -> (bool, Option<usize>, Option<usize>) {
-            let (mut any, mut exact, mut zero) = (false, None, None);
+        // Один проход: (есть ли такая кость, точное совпадение, состояние 0, ближайшее состояние).
+        let scan = |native: bool| -> (bool, Option<usize>, Option<usize>, Option<(i64, usize)>) {
+            let (mut any, mut exact, mut zero, mut near) = (false, None, None, None);
             for (i, a) in self.assets.iter().enumerate() {
                 if a.native_flipped != native {
                     continue;
@@ -93,15 +99,19 @@ impl Item {
                 if a.state == 0 && zero.is_none() {
                     zero = Some(i);
                 }
+                let d = (a.state - state).abs();
+                if near.map_or(true, |(bd, _)| d < bd) {
+                    near = Some((d, i));
+                }
             }
-            (any, exact, zero)
+            (any, exact, zero, near)
         };
-        let (mut any, mut exact, mut zero) = scan(flipped);
+        let (mut any, mut exact, mut zero, mut near) = scan(flipped);
         if !any && flipped {
-            (any, exact, zero) = scan(false);
+            (any, exact, zero, near) = scan(false);
         }
         let _ = any;
-        exact.or(zero)
+        exact.or(zero).or(near.map(|(_, i)| i))
     }
 
     pub fn drawable(&self, start: i64, end: i64, flipped: bool, state: i64) -> Option<&Asset> {
@@ -117,26 +127,35 @@ impl Item {
         ids[idx]
     }
 
-    /// «Кадры предмета» (состояния картинок) в порядке оригинала.
+    /// «Кадры предмета» — номера состояний (`state`) по возрастанию.
     ///
-    /// Оригинал хранит кадры кости в таблице `frame` и берёт их
-    /// `ORDER BY state_weight` (`BoneDAO_Impl` в APK), то есть порядок задаёт
-    /// атрибут `weight` у `edgeAsset`, а не номер `state`. При равных весах
-    /// сортируем по номеру состояния, чтобы порядок был предсказуемым.
+    /// Порядок взят из оригинала: `Unit.nextState` берёт
+    /// `UnitAssets.getStates(name)`, а это `TreeSet<Integer>` — то есть
+    /// состояния всегда идут по возрастанию номера. `weight` у `edgeAsset` —
+    /// это порядок **отрисовки** картинок внутри предмета (слой), а не порядок
+    /// кадров анимации, поэтому на последовательность он не влияет.
     pub fn states(&self) -> Vec<i64> {
-        let mut order: Vec<(i64, i64)> = Vec::new();
+        let mut v: Vec<i64> = Vec::new();
         for a in &self.assets {
-            match order.iter_mut().find(|(_, st)| *st == a.state) {
-                Some(entry) => {
-                    if a.weight < entry.0 {
-                        entry.0 = a.weight;
-                    }
-                }
-                None => order.push((a.weight, a.state)),
+            if !v.contains(&a.state) {
+                v.push(a.state);
             }
         }
-        order.sort_unstable();
-        order.into_iter().map(|(_, st)| st).collect()
+        v.sort_unstable();
+        v
+    }
+
+    /// Точки (id), у которых есть хоть одна картинка — то есть видимые кости.
+    ///
+    /// Остальные точки в предмете служебные: они нужны для поворотов, но
+    /// ничего не рисуют. В редакторе такие кости можно скрыть.
+    pub fn drawn_points(&self) -> std::collections::HashSet<i64> {
+        let mut set = std::collections::HashSet::new();
+        for a in &self.assets {
+            set.insert(a.start);
+            set.insert(a.end);
+        }
+        set
     }
 
     pub fn image(&self, bm: &str) -> Option<&[u8]> {
@@ -312,10 +331,10 @@ mod tests {
         assert_eq!(only_plain.drawable(1, 2, true, 0).unwrap().bm, "plain");
     }
 
-    /// Порядок кадров предмета задаёт `weight` (`state_weight` в редакторе предмета),
-    /// а не номер состояния — так сортирует оригинал (`ORDER BY state_weight`).
+    /// Порядок кадров предмета — по возрастанию номера `state`.
+    /// Так в оригинале: `UnitAssets.getStates` возвращает `TreeSet<Integer>`.
     #[test]
-    fn states_are_ordered_by_weight_like_the_original() {
+    fn states_go_by_state_number_like_the_original_tree_set() {
         let mut a2 = asset(1, 2, 2, false, "st2");
         a2.weight = 1;
         let mut a0 = asset(1, 2, 0, false, "st0");
@@ -323,16 +342,30 @@ mod tests {
         let mut a1 = asset(1, 2, 1, false, "st1");
         a1.weight = 3;
         let it = item(vec![a2, a0, a1]);
-        assert_eq!(it.states(), vec![2, 1, 0], "по возрастанию веса");
+        assert_eq!(it.states(), vec![0, 1, 2], "номер состояния, а не вес");
 
-        // Вес одинаковый — порядок по номеру состояния, без случайности.
         let it = item(vec![asset(1, 2, 4, false, "x"), asset(1, 2, 3, false, "y")]);
         assert_eq!(it.states(), vec![3, 4]);
     }
 
+    /// Если у кости нет запрошенного состояния, картинка не пропадает:
+    /// берётся ближайшее (раньше в таком случае кость исчезала).
     #[test]
-    fn state_without_zero_fallback_gives_nothing() {
-        let it = item(vec![asset(1, 2, 3, false, "a3")]);
-        assert!(it.drawable(1, 2, false, 5).is_none());
+    fn missing_state_falls_back_to_the_closest_one() {
+        let it = item(vec![asset(1, 2, 3, false, "a3"), asset(1, 2, 7, false, "a7")]);
+        assert_eq!(it.drawable(1, 2, false, 5).unwrap().bm, "a3", "ближе состояние 3");
+        assert_eq!(it.drawable(1, 2, false, 99).unwrap().bm, "a7");
+        // состояние 0 в приоритете, как в оригинале
+        let it = item(vec![asset(1, 2, 0, false, "a0"), asset(1, 2, 5, false, "a5")]);
+        assert_eq!(it.drawable(1, 2, false, 5).unwrap().bm, "a5");
+        assert_eq!(it.drawable(1, 2, false, 9).unwrap().bm, "a0");
+    }
+
+    #[test]
+    fn drawn_points_lists_bones_with_pictures() {
+        let it = item(vec![asset(1, 2, 0, false, "a"), asset(2, 3, 0, false, "b")]);
+        let pts = it.drawn_points();
+        assert!(pts.contains(&1) && pts.contains(&2) && pts.contains(&3));
+        assert!(!pts.contains(&9), "кость без картинки — служебная");
     }
 }

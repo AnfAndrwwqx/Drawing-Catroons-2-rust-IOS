@@ -86,6 +86,7 @@ fn render_unit(
     scene_files: &BTreeMap<String, Vec<u8>>,
     names: &mut Interners,
     with_handles: bool,
+    hide_service: bool,
     out: &mut FrameRender,
 ) {
     let Some(item) = lib.item_for(&u.name, scene_files) else {
@@ -149,7 +150,15 @@ fn render_unit(
         out.groups.push(group);
     }
     if with_handles {
+        // Пункт 8: служебные кости (без единой картинки) можно скрыть —
+        // иначе в сложных предметах они закрывают рисунок и мешают попадать пальцем.
+        let drawn = if hide_service { Some(item.drawn_points()) } else { None };
         for p in &st.points {
+            if let Some(d) = &drawn {
+                if !p.is_base && !d.contains(&p.id) {
+                    continue;
+                }
+            }
             out.handles.push(Handle { unit: unit_id, id: p.id, x: p.x, y: p.y, parent: p.parent, base: p.is_base });
         }
     }
@@ -165,6 +174,7 @@ pub fn render_frame(
     scene_files: &BTreeMap<String, Vec<u8>>,
     names: &mut Interners,
     with_handles: bool,
+    hide_service: bool,
 ) -> FrameRender {
     let mut out = FrameRender {
         width,
@@ -191,7 +201,7 @@ pub fn render_frame(
     let mut units: Vec<&PlayUnit> = pf.units.iter().collect();
     units.sort_by_key(|u| u.state.arrange);
     for u in units {
-        render_unit(u, lib, scene_files, names, with_handles, &mut out);
+        render_unit(u, lib, scene_files, names, with_handles, hide_service, &mut out);
     }
     out
 }

@@ -12,7 +12,14 @@
 | Диапазон задаётся **id кадров сцены**, `-1` = границы нет | `FBFAnimation.toIndices` (через `Scene.getIndexOf`, `lastIndex`) |
 | Попадание кадра в диапазон считается по индексу кадра сцены | `FBFAnimation.inRange` |
 | Файл в архиве сцены — `animations_v2.txt`, это **JSON-массив** (`FBFAnimation[]` через Gson) | `SceneHelper.performSaveToPath` / `performLoadingFromPath`, `FBFAnimation.toString/fromString` |
-| Редактор этой анимации — отдельный экран | `FBFAnimationFragment` (ключ `fbf`) |
+| Редактор этой анимации — диалог «АНИМАЦИЯ» | `FBFAnimationFragment` (ключ `fbf`): `mSetupRange`, `mSpeedSeeker`, `mLoop`, `mAnimationToggle`, `mOk`, рабочая копия `mWorkCopy: FBFAnimation` |
+| Ползунок скорости — **11 положений** (0…10), период `53 - 5·скорость`: 53, 48, …, 3 кадра; в подписи «Скорость анимации N» показывается скорость+1, то есть 1…11 | `updateWidgets` (`setMax(10)`, `getSpeed`), `getPeriod(I)I` (`53 - 5*i`), строка `Скорость анимации` |
+| Галочка `mLoop` — это «Чередовать прямой и обратный порядок кадров», то есть **пинг-понг**, а не простой повтор | `updateWidgets` (`mWorkCopy.loop` → `mLoop.setChecked`), `OngoingAnimations.startAnimationFor` передаёт `loop` в `Unit.nextState` |
+| Картинки меняются каждые `period` кадров воспроизведения | `AnimationState.counter`, `counter = (counter + 1) % period` |
+| Порядок картинок — **по возрастанию номера состояния** (`TreeSet`), вес `state_weight` — это слой отрисовки | `Unit.nextState`: `new LinkedList(unitAssets.getStates(name))`, `getStates` возвращает `TreeSet` |
+| Без галочки картинки идут по кругу вперёд (`Collections.rotate`), с галочкой направление разворачивается на границах | `Unit.nextState(UnitAssets, Pair<state, direction>, loop)` |
+| Анимации сцены — `Scene.mUnitAnimations: HashMap<String, FBFAnimation>`, в файл пишется `FBFAnimation[]` | `SceneHelper.getSceneAnimations` / `setSceneAnimations`, `performSaveToPath` (`const-class [L...FBFAnimation;` → `Gson.toJson`) |
+| Другого файла анимаций нет: `animations.txt` в APK не встречается | поиск по строкам всех 12 dex |
 | Скорость в редакторе **предмета** — интервал 100…500 мс шагом 100 (5 положений), подпись в секундах | `AnimateOverlay.progressToIntervalMs` (`progress*100+100`), `intervalMsToProgress`, `INTERVAL_*_MS` |
 | Кадры кости предмета хранятся в БД с полями `state` и `state_weight`, порядок — `ORDER BY state_weight` | `BoneDAO_Impl` (`SELECT ... ORDER BY state_weight`), таблица `frame` |
 | Флаг «много кадров» у предмета — `multiframed="true"` в `manifest.xml` пака | `ManifestHelper.parse` |
@@ -21,10 +28,12 @@
 всех 43 больше одного `state` (у остальных 31 предмета с несколькими `state` флаг
 не выставлен). В `edgeAsset` реально присутствует `weight` (значения 0…7+).
 
-Следствие для нашего кода: «кадры предмета» должны идти в порядке `weight`
-(а не по номеру `state`), покадровая анимация — по диапазону кадров сцены,
-только вперёд, с повтором по флагу. Придуманный ранее общий «лимит кадров»
-(`auto_state_limit`) убран, вместо него — настоящая модель `FbfAnimation`.
+Следствие для нашего кода: «кадры предмета» идут по возрастанию `state`,
+покадровая анимация — по диапазону кадров сцены, картинки меняются каждые
+`period` кадров воспроизведения, по кругу; флаг `loop` — чередование вперёд/назад.
+Придуманный ранее общий «лимит кадров» (`auto_state_limit`) убран, вместо него —
+настоящая модель `FbfAnimation`; значение старого атрибута при открытии сцены
+переносится в `animations_v2.txt` (см. `migrate_legacy_animations`).
 
 ## Привязка точек (пункт 6)
 
@@ -53,3 +62,9 @@
 * Альфа кадра — атрибут `alpha` у юнита (`SceneHelper.parseUnitStateAttributes`
   / `serializeState`), отдельного «применить ко всем кадрам» в коде нет —
   это наше поведение по заданию пользователя.
+* Отдельного «пака образцов» `utsm.packbyherttyimo.atp` (папка `file exmaplses`
+  на Диске): 22 предмета, 271 точка, 149 из них с `fixed="true"`, `kinstop` — 19,
+  `attachable` — 51; картинка есть у каждой точки (то есть «костей без картинки»
+  в этом паке нет). Состояния (`state`) у предметов идут 0…3, у одной кости может
+  не быть части состояний — например у `(H) Upgraded Titan Speakerman v4 Head`
+  есть `bm_1358_state_0/1/2`, а `state_1` у соседних костей отсутствует.

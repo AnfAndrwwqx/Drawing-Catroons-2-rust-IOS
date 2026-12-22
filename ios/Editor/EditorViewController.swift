@@ -582,6 +582,16 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
         sheet.addAction(UIAlertAction(title: "Вписать сцену в экран", style: .default) { [weak self] _ in
             self?.canvas.fitScene()
         })
+        // Пункт 8: служебные кости без картинок можно скрыть — они не рисуют ничего,
+        // но мешают целиться пальцем в рабочие точки.
+        let hidden = editor.state?.hide_service_bones ?? false
+        sheet.addAction(UIAlertAction(title: hidden ? "Показать служебные кости" : "Скрыть служебные кости",
+                                      style: .default) { [weak self] _ in
+            guard let self else { return }
+            _ = self.editor.exec(["op": "set_hide_service_bones", "hide": !hidden])
+            self.canvas.reload()
+            self.toast(!hidden ? "Служебные кости скрыты" : "Служебные кости показаны")
+        })
         sheet.addAction(UIAlertAction(title: "Отмена", style: .cancel))
         present(sheet, animated: true)
     }
