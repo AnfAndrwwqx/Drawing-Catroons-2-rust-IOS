@@ -118,6 +118,7 @@ impl Session {
             name: name.to_string(),
             dirty: true,
             names: Interners::default(),
+            hide_service_bones: false,
             timeline: None,
             clipboard: None,
             undo: Vec::new(),
