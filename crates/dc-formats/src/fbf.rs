@@ -150,7 +150,7 @@ mod tests {
     fn empty_new_scene_file_is_not_an_error() {
         let mut ats = empty_ats();
         ats.files.insert(FILE.into(), b"{}".to_vec());
-        assert!(read(&ats).unwrap().is_empty(), "{} значит «анимаций нет»");
+        assert!(read(&ats).unwrap().is_empty(), "{{}} значит «анимаций нет»");
         ats.files.insert(FILE.into(), b"".to_vec());
         assert!(read(&ats).unwrap().is_empty());
         ats.files.insert(FILE.into(), b"{oops".to_vec());
