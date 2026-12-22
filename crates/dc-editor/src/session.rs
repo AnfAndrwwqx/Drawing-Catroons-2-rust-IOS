@@ -12,6 +12,7 @@ use dc_engine::tween::{span_curve, unit_inbetween, AutoTweenRange, Span};
 use dc_engine::timeline::{key_frame, LazyTimeline, PlayFrame};
 use dc_formats::ati::Point;
 use dc_formats::ats::{read_ats, write_ats, Ats, Frame, Scene, Unit};
+use dc_formats::fbf::FbfAnimation;
 use dc_formats::tweens::SpanKind;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -26,8 +27,6 @@ pub const DEFAULT_INTERFRAMES: i64 = 24;
 /// кости жестом. Поставить `true`, чтобы вернуть прежнее поведение.
 const STRETCH_ON_DRAG: bool = false;
 
-/// Атрибут сцены: сколько кадров держится одно внутреннее состояние предмета.
-const STATE_LIMIT_ATTR: &str = "auto_state_limit";
 
 #[derive(Clone)]
 struct Snapshot {
@@ -101,8 +100,8 @@ impl Session {
             files: BTreeMap::new(),
         };
         ats.update_model_xml();
-        for f in ["metadata.txt", "animations_v2.txt"] {
-            ats.files.insert(f.to_string(), b"{}".to_vec());
+        for (f, body) in [("metadata.txt", "{}"), ("animations_v2.txt", "[]")] {
+            ats.files.insert(f.to_string(), body.as_bytes().to_vec());
             ats.order.push(f.to_string());
         }
         dc_log::info(SRC, format!("Новая сцена «{name}» {width}×{height}"));
@@ -679,60 +678,97 @@ impl Session {
         Ok(render_frame(&pf, w, h, &mut self.lib, &self.ats.files, &mut self.names, true))
     }
 
-    /// Общая подготовка кадра к отрисовке: привязка точек и авто-смена
-    /// внутренних кадров предмета (пункты 3, 6, 9 списка).
-    fn prepare_frame(&mut self, pf: &mut PlayFrame, auto_state: bool) {
+    /// Общая подготовка кадра к отрисовке: привязка точек и покадровая
+    /// анимация предметов (пункты 3, 6, 9 списка).
+    fn prepare_frame(&mut self, pf: &mut PlayFrame, with_fbf: bool) {
         dc_engine::attach::resolve_slaves(pf);
-        if auto_state {
-            // Автосмена внутренних кадров предмета — только на воспроизведении:
-            // в редакторе картинка должна соответствовать `state` из файла.
-            self.advance_assets_state(pf);
+        if with_fbf {
+            // Покадровая анимация — только на воспроизведении: в редакторе
+            // картинка должна соответствовать `state` из файла.
+            self.apply_fbf(pf);
         }
     }
 
-    /// Лимит кадров на одно внутреннее состояние предмета (0 — выключено).
-    /// Хранится атрибутом сцены `auto_state_limit`, поэтому переживает сохранение.
-    pub fn assets_state_limit(&self) -> i64 {
-        self.ats
-            .scene
-            .attrs
-            .get(STATE_LIMIT_ATTR)
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .unwrap_or(0)
-            .clamp(0, 20)
+    /// Внутренние картинки предмета (номера `state`) — для панели покадровой анимации.
+    pub fn item_states(&mut self, unit: &str) -> Result<Vec<i64>, String> {
+        let item = self
+            .lib
+            .item_for(unit, &self.ats.files)
+            .ok_or_else(|| format!("модель юнита «{unit}» не найдена"))?;
+        Ok(item.states())
     }
 
-    pub fn set_assets_state_limit(&mut self, limit: i64) -> Result<(), String> {
-        let v = limit.clamp(0, 20);
-        if v == 0 {
-            self.ats.scene.attrs.remove(STATE_LIMIT_ATTR);
-        } else {
-            self.ats.scene.attrs.insert(STATE_LIMIT_ATTR.to_string(), v.to_string());
+    /// Покадровые анимации сцены (`animations_v2.txt`, порт `units.FBFAnimation`).
+    pub fn fbf_list(&self) -> Result<Vec<FbfAnimation>, String> {
+        dc_formats::fbf::read(&self.ats)
+    }
+
+    /// Задать/заменить анимацию юнита: диапазон кадров сцены (по `id`), период 1–20, повтор.
+    pub fn fbf_set(&mut self, unit: &str, start: i64, end: i64, period: i64, loop_on: bool) -> Result<(), String> {
+        if unit.trim().is_empty() {
+            return Err("не указан юнит".into());
         }
+        let ids: Vec<i64> = self.ats.scene.frames.iter().map(|f| f.id).collect();
+        for v in [start, end] {
+            if v != dc_formats::fbf::NO_BOUND && !ids.contains(&v) {
+                return Err(format!("кадра {v} нет в сцене"));
+            }
+        }
+        if start != dc_formats::fbf::NO_BOUND
+            && end != dc_formats::fbf::NO_BOUND
+            && start > end
+        {
+            return Err("начало диапазона позже конца".into());
+        }
+        self.push_undo();
+        let mut list = dc_formats::fbf::read(&self.ats)?;
+        list.retain(|a| a.unitname != unit);
+        list.push(FbfAnimation::new(unit, start, end, period, loop_on));
+        dc_formats::fbf::write(&mut self.ats, &list)?;
         self.changed();
         Ok(())
     }
 
-    /// Переключает внутреннее состояние картинок у юнитов: каждые `limit`
-    /// кадров воспроизведения — следующее по порядку `state` (без пинг-понга).
-    fn advance_assets_state(&mut self, pf: &mut PlayFrame) {
-        let limit = self.assets_state_limit();
-        if limit <= 0 || pf.index == 0 {
+    /// Убрать анимацию юнита. Возвращает `true`, если она была.
+    pub fn fbf_remove(&mut self, unit: &str) -> Result<bool, String> {
+        let mut list = dc_formats::fbf::read(&self.ats)?;
+        let before = list.len();
+        list.retain(|a| a.unitname != unit);
+        if list.len() == before {
+            return Ok(false);
+        }
+        self.push_undo();
+        dc_formats::fbf::write(&mut self.ats, &list)?;
+        self.changed();
+        Ok(true)
+    }
+
+    /// Проставляет картинки юнитов по покадровой анимации для этого кадра.
+    ///
+    /// Отсчёт идёт от начала диапазона по ключевым кадрам сцены, картинки
+    /// берутся в порядке `weight` (как `ORDER BY state_weight` в редакторе
+    /// предмета), только вперёд: без `loop` анимация замирает на последней.
+    fn apply_fbf(&mut self, pf: &mut PlayFrame) {
+        if pf.units.is_empty() {
             return;
         }
-        let step = (pf.index as i64 / limit) as usize;
-        if step == 0 {
+        let Ok(anims) = dc_formats::fbf::read(&self.ats) else {
+            dc_log::warn(SRC, "animations_v2.txt не разобран: покадровая анимация пропущена");
+            return;
+        };
+        if anims.is_empty() {
             return;
         }
+        let key = pf.key_index;
         for u in pf.units.iter_mut() {
+            let Some(anim) = anims.iter().find(|a| a.unitname == u.name) else { continue };
             let Some(item) = self.lib.item_for(&u.name, &self.ats.files) else { continue };
             let states = item.states();
             if states.len() < 2 {
                 continue;
             }
-            let cur = u.state.assets_state;
-            let idx = states.iter().position(|s| *s == cur).unwrap_or(0);
-            u.state.assets_state = states[(idx + step) % states.len()];
+            let Some(idx) = anim.picture_index(key, states.len()) else { continue };
+            u.state.assets_state = states[idx];
         }
     }
 
@@ -887,7 +923,7 @@ impl Session {
             "current": i,
             "units": units,
             "packs": packs,
-            "state_limit": self.assets_state_limit(),
+            "fbf": self.fbf_list().unwrap_or_default(),
             "camera": [cam.scale, cam.rotate, cam.tx, cam.ty],
             "can_undo": self.can_undo(),
             "can_redo": self.can_redo(),
@@ -966,16 +1002,38 @@ mod tests {
     }
 
     #[test]
-    fn state_limit_lives_in_scene_attrs_and_survives_save() {
+    fn fbf_animation_is_written_to_the_scene_and_survives_save() {
         let mut s = session_with_unit();
-        assert_eq!(s.assets_state_limit(), 0);
-        s.set_assets_state_limit(40).unwrap();
-        assert_eq!(s.assets_state_limit(), 20, "лимит ограничен 20 кадрами");
-        s.set_assets_state_limit(5).unwrap();
+        s.add_frame();
+        assert!(s.fbf_list().unwrap().is_empty());
+        s.fbf_set("p:arm", 0, 1, 3, true).unwrap();
+        let list = s.fbf_list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].period, 3);
         let bytes = s.save().unwrap();
         let back = Session::open(&bytes, "x").unwrap();
-        assert_eq!(back.assets_state_limit(), 5);
-        assert_eq!(back.ats.scene.attrs.get("auto_state_limit").map(|v| v.as_str()), Some("5"));
+        let list = back.fbf_list().unwrap();
+        assert_eq!(list.len(), 1, "анимация переживает сохранение");
+        assert_eq!(list[0].unitname, "p:arm");
+        assert!(list[0].loop_on);
+        assert_eq!(back.state_json()["fbf"].as_array().map(|a| a.len()), Some(1));
+        // повторная установка заменяет, а не дублирует
+        let mut s2 = Session::open(&bytes, "x").unwrap();
+        s2.fbf_set("p:arm", 0, 1, 5, false).unwrap();
+        assert_eq!(s2.fbf_list().unwrap().len(), 1);
+        assert_eq!(s2.fbf_list().unwrap()[0].period, 5);
+        assert!(s2.fbf_remove("p:arm").unwrap());
+        assert!(s2.fbf_list().unwrap().is_empty());
+        assert!(!s2.fbf_remove("p:arm").unwrap());
+    }
+
+    #[test]
+    fn fbf_set_rejects_bad_ranges() {
+        let mut s = session_with_unit();
+        s.add_frame();
+        assert!(s.fbf_set("p:arm", 1, 0, 2, false).is_err(), "начало позже конца");
+        assert!(s.fbf_set("p:arm", 0, 99, 2, false).is_err(), "такого кадра нет");
+        assert!(s.fbf_set("", 0, 1, 2, false).is_err(), "пустое имя");
     }
 
     #[test]

@@ -11,6 +11,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Тесты
+        env:
+          # Без цвета: в логе остаются ANSI-коды, из-за которых не находились строки ошибок.
+          CARGO_TERM_COLOR: never
         run: |
           # Без pipefail провал `cargo test` прятался за `tee`: шаг «проходил», а тесты
           # могли не собраться. Проверяем код возврата явно.
@@ -21,6 +24,27 @@ jobs:
       - name: Ошибки в аннотации
         if: failure()
         run: |
-          grep -E "^error(\[|:)|^test .* FAILED|panicked at|failures:" test.log | head -30 | while IFS= read -r line; do
-            echo "::error::$line"
-          done
+          # Логи Actions не всегда доступны (скачивание уходит на внешнее хранилище),
+          # поэтому строки с ошибками выносим аннотациями — они читаются через API.
+          if [ -f test.log ]; then
+            # На всякий случай снимаем ANSI-коды: иначе строки ошибок не находятся.
+            sed -e 's/\x1b\[[0-9;]*m//g' test.log > plain.log || cp test.log plain.log
+            grep -E "^error(\[|:)|^ *--> |^test .* FAILED|panicked at|failures:|^warning: unused" plain.log \
+              | head -30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            # Окно вокруг первой ошибки: текст ошибки и адрес файла.
+            first=$(grep -n -m1 -E "^error" plain.log | cut -d: -f1)
+            if [ -n "$first" ]; then
+              from=$((first > 4 ? first - 4 : 1))
+              sed -n "${from},$((first + 24))p" plain.log | while IFS= read -r line; do
+                echo "::error::ошибка: $line"
+              done
+            fi
+            # Хвост лога: даже если шаблон ничего не нашёл, причина провала будет видна.
+            tail -20 plain.log | while IFS= read -r line; do
+              echo "::error::хвост: $line"
+            done
+          else
+            echo "::error::test.log не создан: сборка упала до запуска тестов"
+          fi

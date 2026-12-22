@@ -10,6 +10,8 @@
   скриптом `tools/make_content.py`.
 
 Подробности для разработчика: [docs/dev.md](docs/dev.md).
+Отчёт по 13 пунктам доработки: [docs/report-13-items.md](docs/report-13-items.md).
+Что подтверждено по коду приложения (12 dex): [docs/apk-analysis/dex-findings.md](docs/apk-analysis/dex-findings.md).
 
 ## Сборка
 
