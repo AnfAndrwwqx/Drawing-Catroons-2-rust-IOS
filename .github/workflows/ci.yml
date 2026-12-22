@@ -28,10 +28,14 @@ jobs:
               | head -30 | while IFS= read -r line; do
               echo "::error::$line"
             done
-            # Начало лога: первые ошибки компиляции и адреса файлов.
-            head -45 test.log | while IFS= read -r line; do
-              echo "::error::начало: $line"
-            done
+            # Окно вокруг первой ошибки: текст ошибки и адрес файла.
+            first=$(grep -n -m1 -E "^error" test.log | cut -d: -f1)
+            if [ -n "$first" ]; then
+              from=$((first > 4 ? first - 4 : 1))
+              sed -n "${from},$((first + 24))p" test.log | while IFS= read -r line; do
+                echo "::error::ошибка: $line"
+              done
+            fi
             # Хвост лога: даже если шаблон ничего не нашёл, причина провала будет видна.
             tail -20 test.log | while IFS= read -r line; do
               echo "::error::хвост: $line"
