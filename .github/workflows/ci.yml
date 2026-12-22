@@ -21,6 +21,17 @@ jobs:
       - name: Ошибки в аннотации
         if: failure()
         run: |
-          grep -E "^error(\[|:)|^test .* FAILED|panicked at|failures:" test.log | head -30 | while IFS= read -r line; do
-            echo "::error::$line"
-          done
+          # Логи Actions не всегда доступны (скачивание уходит на внешнее хранилище),
+          # поэтому строки с ошибками выносим аннотациями — они читаются через API.
+          if [ -f test.log ]; then
+            grep -E "^error(\[|:)|^test .* FAILED|panicked at|failures:|^warning: unused" test.log \
+              | head -30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            # Хвост лога: даже если шаблон ничего не нашёл, причина провала будет видна.
+            tail -20 test.log | while IFS= read -r line; do
+              echo "::error::хвост: $line"
+            done
+          else
+            echo "::error::test.log не создан: сборка упала до запуска тестов"
+          fi
