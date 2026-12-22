@@ -262,38 +262,70 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var lastBoundsSize = CGSize.zero
-    /// Пока палец на холсте, не пересчитываем положение содержимого: перестройка
-    /// панели меняет размер холста, и без этого камера «прыгала» под пальцем.
-    private var gestureActive = false
-    /// Сдвиг центрирования, отложенный до конца жеста.
+    /// Сколько пальцев сейчас на холсте. Считаем по касаниям самой вью, а не по
+    /// распознавателям: палец, который просто лежит (без движения), не запускает
+    /// `UIPanGestureRecognizer`, но камеру под ним двигать всё равно нельзя.
+    private var fingersDown = 0
+    /// Сдвиг центрирования, отложенный до того, как все пальцы отпустят холст.
     private var pendingRecenter = CGPoint.zero
+    /// Есть ли сейчас жест, который сам управляет положением сцены.
+    private var gestureActive: Bool { fingersDown > 0 }
 
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        fingersDown += touches.count
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        fingersDown = max(0, fingersDown - touches.count)
+        flushPendingRecenter()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        fingersDown = max(0, fingersDown - touches.count)
+        flushPendingRecenter()
+    }
+
+    /// Пересчитывает положение содержимого под новый размер холста.
+    ///
+    /// Пока палец на холсте, размер менять «на лету» нельзя: содержимое уезжает
+    /// из-под пальца — это и было «камера прыгает при смене кадров». Поэтому
+    /// сдвиг копится и применяется один раз, когда все пальцы отпущены.
     override func layoutSubviews() {
         super.layoutSubviews()
         let size = bounds.size
-        if size != lastBoundsSize {
-            if !fitted, lastFrame != nil {
-                fitScene()
-            } else if lastBoundsSize != .zero, size.width > 1, size.height > 1 {
-                // Холст изменил размер (панель, поворот экрана): держим содержимое по центру,
-                // а не оставляем его висеть в углу с обрезанным краем.
-                let dx = (size.width - lastBoundsSize.width) / 2
-                let dy = (size.height - lastBoundsSize.height) / 2
-                if abs(dx) > 0.5 || abs(dy) > 0.5 {
-                    if gestureActive {
-                        // Под пальцем ничего не двигаем — иначе камера/сцена прыгает
-                        // в момент смены кадра или раскрытия панели.
-                        pendingRecenter.x += dx
-                        pendingRecenter.y += dy
-                    } else {
-                        viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: dx, y: dy))
-                        applyViewTransform()
-                        refreshOverlay()
-                    }
-                }
-            }
-            lastBoundsSize = size
+        guard size != lastBoundsSize else { return }
+        defer { lastBoundsSize = size }
+        if !fitted, lastFrame != nil {
+            // Первое вписывание сцены — жест ещё не начат, это не «прыжок».
+            if !gestureActive { fitScene() }
+            return
         }
+        guard lastBoundsSize != .zero, size.width > 1, size.height > 1 else { return }
+        let dx = (size.width - lastBoundsSize.width) / 2
+        let dy = (size.height - lastBoundsSize.height) / 2
+        guard abs(dx) > 0.5 || abs(dy) > 0.5 else { return }
+        if gestureActive {
+            pendingRecenter.x += dx
+            pendingRecenter.y += dy
+        } else {
+            viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: dx, y: dy))
+            applyViewTransform()
+            refreshOverlay()
+        }
+    }
+
+    /// Применяет отложенное центрирование, когда пальцев на холсте не осталось.
+    private func flushPendingRecenter() {
+        guard fingersDown == 0 else { return }
+        let d = pendingRecenter
+        pendingRecenter = .zero
+        guard abs(d.x) > 0.5 || abs(d.y) > 0.5 else { return }
+        viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: d.x, y: d.y))
+        applyViewTransform()
+        refreshOverlay()
     }
 
     /// Вписывает в экран **всё содержимое кадра**, а не только прямоугольник сцены.
@@ -317,20 +349,17 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         reapply()
     }
 
-    /// Начало жеста: до конца жеста не трогаем преобразование холста.
-    private func beginGesture() {
-        gestureActive = true
+    /// Конец жеста распознавателя: если пальцев на холсте не осталось —
+    /// применяем отложенное центрирование (одним движением, не под пальцем).
+    private func endGesture() {
+        flushPendingRecenter()
     }
 
-    /// Конец жеста: применяем отложенное центрирование одним движением.
-    private func endGesture() {
-        gestureActive = false
-        let d = pendingRecenter
-        pendingRecenter = .zero
-        guard abs(d.x) > 0.5 || abs(d.y) > 0.5 else { return }
-        viewMatrix = viewMatrix.concatenating(CGAffineTransform(translationX: d.x, y: d.y))
-        applyViewTransform()
-        refreshOverlay()
+    /// Начало жеста распознавателя. Отдельного состояния не нужно: пока на
+    /// холсте есть палец, содержимое не пересчитывается (см. `fingersDown`).
+    private func beginGesture() {
+        // Если палец лёг и тут же начал жест — отложенный сдвиг уже некуда
+        // применять до конца жеста, поэтому просто ждём `endGesture`.
     }
 
     /// Прямоугольник всего, что нужно видеть в правке позы: кадр сцены плюс все точки скелетов
@@ -579,7 +608,10 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         switch g.state {
         case .began:
             beginGesture()
-            lastPan = .zero
+            // Отсчёт ведём от того положения, в котором жест распознан: до `.began`
+            // палец уже мог сдвинуться на порог распознавания, и если взять ноль,
+            // первый шаг дёргал сцену на этот порог (особенно заметно при смене кадров).
+            lastPan = g.translation(in: self)
             drag = nil
             cameraEditing = false
             let p = g.location(in: self)
@@ -636,7 +668,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         switch g.state {
         case .began:
             beginGesture()
-            lastScale = 1
+            lastScale = g.scale
             if mode == .camera {
                 editor?.exec(["op": "begin_edit"])
                 cameraEditing = true
@@ -670,7 +702,7 @@ final class SceneCanvasView: UIView, UIGestureRecognizerDelegate {
         switch g.state {
         case .began:
             beginGesture()
-            lastRotation = 0
+            lastRotation = g.rotation
             editor?.exec(["op": "begin_edit"])
             cameraEditing = true
         case .changed:

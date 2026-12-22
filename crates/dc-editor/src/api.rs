@@ -80,6 +80,10 @@ pub fn exec(s: &mut Session, cmd: &str) -> String {
                 i64_arg(&c, "period")?,
                 c.get("loop").and_then(|v| v.as_bool()).unwrap_or(false),
             )?,
+            "set_hide_service_bones" => {
+                let v = s.set_hide_service_bones(c.get("hide").and_then(|x| x.as_bool()).unwrap_or(false));
+                extra = json!({ "hide": v });
+            }
             "fbf_remove" => {
                 let had = s.fbf_remove(str_arg(&c, "unit")?)?;
                 extra = json!({ "removed": had });

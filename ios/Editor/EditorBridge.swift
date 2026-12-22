@@ -149,6 +149,8 @@ struct EditorState: Decodable {
     let can_undo: Bool
     let can_redo: Bool
     let can_paste: Bool
+    /// Скрыты ли служебные кости (только вид редактора, в файлы не пишется).
+    let hide_service_bones: Bool?
     let dirty: Bool
 }
 
