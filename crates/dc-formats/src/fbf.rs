@@ -34,8 +34,10 @@ pub struct FbfAnimation {
     pub end_frame_id: i64,
     #[serde(default)]
     pub period: i64,
-    #[serde(default)]
-    pub loop: bool,
+    /// Поле называется `loop`, но это ключевое слово Rust — поэтому имя поля
+    /// другое, а в JSON пишется ровно как в оригинале.
+    #[serde(default, rename = "loop")]
+    pub loop_on: bool,
 }
 
 impl FbfAnimation {
@@ -45,7 +47,7 @@ impl FbfAnimation {
             start_frame_id: start,
             end_frame_id: end,
             period: period.clamp(MIN_PERIOD, MAX_PERIOD),
-            loop: loop_on,
+            loop_on,
         }
     }
 
@@ -72,7 +74,7 @@ impl FbfAnimation {
             return None;
         }
         let step = (frame_index - first) / period;
-        Some(if self.loop {
+        Some(if self.loop_on {
             step % pictures
         } else {
             step.min(pictures - 1)

@@ -1015,7 +1015,7 @@ mod tests {
         let list = back.fbf_list().unwrap();
         assert_eq!(list.len(), 1, "анимация переживает сохранение");
         assert_eq!(list[0].unitname, "p:arm");
-        assert!(list[0].loop);
+        assert!(list[0].loop_on);
         assert_eq!(back.state_json()["fbf"].as_array().map(|a| a.len()), Some(1));
         // повторная установка заменяет, а не дублирует
         let mut s2 = Session::open(&bytes, "x").unwrap();
