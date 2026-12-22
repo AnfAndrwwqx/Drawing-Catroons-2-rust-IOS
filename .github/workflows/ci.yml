@@ -24,7 +24,7 @@ jobs:
           # Логи Actions не всегда доступны (скачивание уходит на внешнее хранилище),
           # поэтому строки с ошибками выносим аннотациями — они читаются через API.
           if [ -f test.log ]; then
-            grep -E "^error(\[|:)|^test .* FAILED|panicked at|failures:|^warning: unused" test.log \
+            grep -E "^error(\[|:)|^ *--> |^test .* FAILED|panicked at|failures:|^warning: unused" test.log \
               | head -30 | while IFS= read -r line; do
               echo "::error::$line"
             done
