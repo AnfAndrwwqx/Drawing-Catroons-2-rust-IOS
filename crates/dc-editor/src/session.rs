@@ -100,8 +100,8 @@ impl Session {
             files: BTreeMap::new(),
         };
         ats.update_model_xml();
-        for f in ["metadata.txt", "animations_v2.txt"] {
-            ats.files.insert(f.to_string(), b"{}".to_vec());
+        for (f, body) in [("metadata.txt", "{}"), ("animations_v2.txt", "[]")] {
+            ats.files.insert(f.to_string(), body.as_bytes().to_vec());
             ats.order.push(f.to_string());
         }
         dc_log::info(SRC, format!("Новая сцена «{name}» {width}×{height}"));

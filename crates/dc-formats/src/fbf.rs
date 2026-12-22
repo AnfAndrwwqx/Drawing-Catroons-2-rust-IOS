@@ -83,23 +83,24 @@ impl FbfAnimation {
 }
 
 /// Читает анимации сцены. Битый JSON — ошибка, чтобы не затереть файл при сохранении.
+///
+/// Пустой файл и `{}` (так выглядит файл новой сцены) считаются пустым списком:
+/// это не порча данных, анимаций там просто нет.
 pub fn read(ats: &Ats) -> Result<Vec<FbfAnimation>, String> {
     let Some(bytes) = ats.files.get(FILE) else { return Ok(Vec::new()) };
     let text = std::str::from_utf8(bytes).map_err(|e| format!("{FILE} не в UTF-8: {e}"))?;
-    if text.trim().is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
         return Ok(Vec::new());
     }
-    serde_json::from_str(text).map_err(|e| format!("{FILE} не разобран: {e}"))
+    serde_json::from_str(trimmed).map_err(|e| format!("{FILE} не разобран: {e}"))
 }
 
-/// Записывает анимации в сцену (файл и разобранное поле). Пустой список убирает файл.
+/// Записывает анимации в сцену (файл и разобранное поле).
+///
+/// Пустой список — это `[]`, а не удаление файла: оригинал всегда пишет файл
+/// целиком (`Gson` от пустого массива), и сцена без него читается только нами.
 pub fn write(ats: &mut Ats, animations: &[FbfAnimation]) -> Result<(), String> {
-    if animations.is_empty() {
-        ats.files.remove(FILE);
-        ats.order.retain(|n| n != FILE);
-        ats.animations = None;
-        return Ok(());
-    }
     let text = serde_json::to_string(animations).map_err(|e| format!("{FILE} не собран: {e}"))?;
     ats.files.insert(FILE.to_string(), text.clone().into_bytes());
     if !ats.order.iter().any(|n| n == FILE) {
@@ -146,6 +147,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_new_scene_file_is_not_an_error() {
+        let mut ats = empty_ats();
+        ats.files.insert(FILE.into(), b"{}".to_vec());
+        assert!(read(&ats).unwrap().is_empty(), "{} значит «анимаций нет»");
+        ats.files.insert(FILE.into(), b"".to_vec());
+        assert!(read(&ats).unwrap().is_empty());
+        ats.files.insert(FILE.into(), b"{oops".to_vec());
+        assert!(read(&ats).is_err(), "порчу не прячем");
+    }
+
+    #[test]
     fn reads_an_array_like_the_original_writes_it() {
         let mut ats = empty_ats();
         ats.files.insert(
@@ -167,7 +179,8 @@ mod tests {
         assert!(ats.order.iter().any(|n| n == FILE));
         assert_eq!(read(&ats).unwrap(), list);
         write(&mut ats, &[]).unwrap();
-        assert!(!ats.files.contains_key(FILE), "пустой список убирает файл");
+        assert_eq!(ats.files.get(FILE).map(|b| b.as_slice()), Some(&b"[]"[..]),
+            "пустой список — это массив, а не удаление файла");
         assert!(read(&ats).unwrap().is_empty());
     }
 
