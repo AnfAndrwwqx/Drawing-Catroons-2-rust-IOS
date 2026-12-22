@@ -150,8 +150,6 @@ struct EditorState: Decodable {
     let can_redo: Bool
     let can_paste: Bool
     let dirty: Bool
-    /// Сколько кадров держится одно внутреннее состояние предмета (0 — автосмена выключена).
-    let state_limit: Int?
 }
 
 struct CommandExtra: Decodable {
@@ -263,6 +261,14 @@ final class Editor {
         let s = String(cString: raw)
         unitNameCache[id] = s
         return s
+    }
+
+    /// Покадровые анимации сцены (`animations_v2.txt`).
+    func fbfList() -> [[String: Any]] {
+        guard let json = rawExec(["op": "fbf_list"]),
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              (obj["ok"] as? Bool) == true else { return [] }
+        return obj["extra"] as? [[String: Any]] ?? []
     }
 
     /// Слои сцены в порядке отрисовки (снизу вверх): панель без выделения.

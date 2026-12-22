@@ -66,7 +66,24 @@ pub fn exec(s: &mut Session, cmd: &str) -> String {
                 let n = s.set_alpha_all_frames(str_arg(&c, "name")?, f64_arg(&c, "alpha")? as f32)?;
                 extra = json!({ "frames": n });
             }
-            "set_state_limit" => s.set_assets_state_limit(i64_arg(&c, "limit")?)?,
+            "item_states" => {
+                let st = s.item_states(str_arg(&c, "unit")?)?;
+                extra = json!({ "states": st });
+            }
+            "fbf_list" => {
+                extra = json!(s.fbf_list()?);
+            }
+            "fbf_set" => s.fbf_set(
+                str_arg(&c, "unit")?,
+                i64_arg(&c, "start")?,
+                i64_arg(&c, "end")?,
+                i64_arg(&c, "period")?,
+                c.get("loop").and_then(|v| v.as_bool()).unwrap_or(false),
+            )?,
+            "fbf_remove" => {
+                let had = s.fbf_remove(str_arg(&c, "unit")?)?;
+                extra = json!({ "removed": had });
+            }
             "layers" => {
                 extra = s.layer_list(c.get("selected").and_then(|v| v.as_str()));
             }

@@ -311,12 +311,9 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             addPanelButton("ВЫШЕ", "props_up", #selector(layerUpTapped), enabled: hasUnit)
             addPanelButton("НИЖЕ", "props_down", #selector(layerDownTapped), enabled: hasUnit)
             addPanelButton("КАДРЫ ПРЕДМЕТА", "props_state", #selector(statesTapped), enabled: hasUnit)
-            if hasUnit {
-                // Пункт 9: сколько кадров держится одно внутреннее состояние предмета.
-                addStateLimitBlock()
-            }
             addPanelButton("ИНФО", "props_hint", #selector(infoTapped), enabled: hasUnit)
             addPanelButton("УДАЛИТЬ", "props_delete", #selector(delUnitTapped), enabled: hasUnit)
+            addPanelButton("FBF", "props_state", #selector(fbfTapped), enabled: hasUnit)
             addPanelButton("TWEEN", "props_tween", #selector(tweenTapped), enabled: true)
             addPanelButton("ВЫДЕЛИТЬ", "props_lock_others", #selector(soonTapped), enabled: true)
             addPanelButton("ЕЩЁ", "props_numbers", #selector(moreTapped), enabled: true)
@@ -365,24 +362,6 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
             self.refreshUI()
         }, for: .touchUpInside)
         panelStack.addArrangedSubview(applyAll)
-    }
-
-    /// Ползунок «сколько кадров держится внутреннее состояние предмета» (пункт 9).
-    private func addStateLimitBlock() {
-        let limit = editor.state?.state_limit ?? 0
-        let caption = panelCaption("КАДРЫ ПРЕДМЕТА")
-        panelStack.addArrangedSubview(caption)
-
-        let (holder, slider) = verticalSlider(min: 1, max: 20, value: Float(max(limit, 1)))
-        slider.addTarget(self, action: #selector(stateLimitCommitted(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-        panelStack.addArrangedSubview(holder)
-
-        let off = panelSmallButton(limit == 0 ? "ВЫКЛ ✓" : "ВЫКЛ")
-        off.addAction(UIAction { [weak self] _ in
-            self?.run(["op": "set_state_limit", "limit": 0])
-            self?.toast("Автосмена кадров предмета выключена")
-        }, for: .touchUpInside)
-        panelStack.addArrangedSubview(off)
     }
 
     /// Слои сцены в порядке отрисовки (пункт 11): тап по строке выделяет юнит.
@@ -469,12 +448,6 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
         toast("Прозрачность: \(Int(sender.value * 100))%")
     }
 
-    @objc private func stateLimitCommitted(_ sender: UISlider) {
-        let limit = Int(sender.value.rounded())
-        run(["op": "set_state_limit", "limit": limit])
-        toast("Кадров на состояние: \(limit)")
-    }
-
     // MARK: - Обновление интерфейса
 
     private func refreshUI() {
@@ -540,6 +513,21 @@ final class EditorViewController: UIViewController, SceneCanvasDelegate {
     }
     @objc private func pasteFrameTapped() { run(["op": "paste_frame"]) }
     @objc private func soonTapped() { toast("Эта функция появится позже") }
+
+    /// Покадровая анимация предмета (диапазон кадров, период 1–20, повтор).
+    @objc private func fbfTapped() {
+        guard let st = editor.state else { return }
+        let sheet = FbfSheet(editor: editor,
+                             currentFrame: st.current,
+                             frames: st.frames,
+                             selectedUnit: canvas.selectedUnit) { [weak self] in
+            self?.canvas.reload()
+            self?.refreshUI()
+        }
+        let host = UIHostingController(rootView: sheet)
+        host.modalPresentationStyle = .formSheet
+        present(host, animated: true)
+    }
 
     /// Экран авто-твинов: диапазоны кадров со своей кривой, тряской и «колесом».
     @objc private func tweenTapped() {

@@ -117,12 +117,26 @@ impl Item {
         ids[idx]
     }
 
-    /// Сколько разных «кадров предмета» (состояний картинок) у модели.
+    /// «Кадры предмета» (состояния картинок) в порядке оригинала.
+    ///
+    /// Оригинал хранит кадры кости в таблице `frame` и берёт их
+    /// `ORDER BY state_weight` (`BoneDAO_Impl` в APK), то есть порядок задаёт
+    /// атрибут `weight` у `edgeAsset`, а не номер `state`. При равных весах
+    /// сортируем по номеру состояния, чтобы порядок был предсказуемым.
     pub fn states(&self) -> Vec<i64> {
-        let mut v: Vec<i64> = self.assets.iter().map(|a| a.state).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
+        let mut order: Vec<(i64, i64)> = Vec::new();
+        for a in &self.assets {
+            match order.iter_mut().find(|(_, st)| *st == a.state) {
+                Some(entry) => {
+                    if a.weight < entry.0 {
+                        entry.0 = a.weight;
+                    }
+                }
+                None => order.push((a.weight, a.state)),
+            }
+        }
+        order.sort_unstable();
+        order.into_iter().map(|(_, st)| st).collect()
     }
 
     pub fn image(&self, bm: &str) -> Option<&[u8]> {
@@ -296,6 +310,24 @@ mod tests {
         assert_eq!(it.drawable(1, 2, false, 0).unwrap().bm, "plain");
         let only_plain = item(vec![asset(1, 2, 0, false, "plain")]);
         assert_eq!(only_plain.drawable(1, 2, true, 0).unwrap().bm, "plain");
+    }
+
+    /// Порядок кадров предмета задаёт `weight` (`state_weight` в редакторе предмета),
+    /// а не номер состояния — так сортирует оригинал (`ORDER BY state_weight`).
+    #[test]
+    fn states_are_ordered_by_weight_like_the_original() {
+        let mut a2 = asset(1, 2, 2, false, "st2");
+        a2.weight = 1;
+        let mut a0 = asset(1, 2, 0, false, "st0");
+        a0.weight = 5;
+        let mut a1 = asset(1, 2, 1, false, "st1");
+        a1.weight = 3;
+        let it = item(vec![a2, a0, a1]);
+        assert_eq!(it.states(), vec![2, 1, 0], "по возрастанию веса");
+
+        // Вес одинаковый — порядок по номеру состояния, без случайности.
+        let it = item(vec![asset(1, 2, 4, false, "x"), asset(1, 2, 3, false, "y")]);
+        assert_eq!(it.states(), vec![3, 4]);
     }
 
     #[test]
